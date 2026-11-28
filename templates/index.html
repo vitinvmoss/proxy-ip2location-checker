@@ -16,7 +16,7 @@ body{margin:0;background:#f5f7fb;color:#111827;font-family:-apple-system,BlinkMa
 </main>
 <div id="details" class="details"><div class="modal"><button id="close" class="close">Close</button><h3 id="title"></h3><div id="body"></div></div></div>
 <script>
-const $=s=>document.querySelector(s);let results=[];let timer=null;let started=0;
+const $=s=>document.querySelector(s);let results=[];let timer=null;let started=0;let pollFails=0;let autoRetried=false;function stopPoll(){if(timer){clearInterval(timer);timer=null}}
 function esc(v){return String(v??'').replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]))}
 async function cp(v){if(!v)return;try{await navigator.clipboard.writeText(v);toast('Copied')}catch(e){const t=document.createElement('textarea');t.value=v;document.body.appendChild(t);t.select();document.execCommand('copy');t.remove();toast('Copied')}}
 function toast(t){$('#status').textContent=t;setTimeout(()=>$('#status').textContent='',900)}
@@ -47,5 +47,36 @@ function details(i){const x=results[i],s=x.summary||{},p=s.providers||{};$('#tit
  html+=`<h3>Full result JSON</h3><pre style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(JSON.stringify(x.summary||{},null,2))}</pre>`;$('#body').innerHTML=html;$('#details').style.display='block'}
 $('#close').onclick=()=>$('#details').style.display='none';$('#details').onclick=e=>{if(e.target.id==='details')$('#details').style.display='none'};
 $('#clear').onclick=()=>{$('#input').value='';results=[];render();$('#count').textContent=''};
-$('#go').onclick=async()=>{const text=$('#input').value.trim();if(!text)return toast('Paste proxies first.');if(timer)clearInterval(timer);$('#go').disabled=true;$('#rows').innerHTML='';results=[];render();$('#status').textContent='Starting…';$('#count').textContent='';try{const r=await fetch('/api/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text})});const d=await r.json();if(!r.ok)throw Error(d.error||'Failed');const jid=d.job_id;started=Date.now();timer=setInterval(async()=>{try{const q=await fetch('/api/job/'+jid);const j=await q.json();if(!q.ok)throw Object.assign(new Error(q.status===404?'Job not found - the server restarted while this job was running, please run the check again.':(j.error||('Job unavailable (HTTP '+q.status+')'))),{friendly:q.status===404});results=(j.results||[]).filter(Boolean);render();const detected=results.filter(x=>x.status&&x.status!=='detecting').length;$('#count').textContent=`${j.completed}/${j.total} completed`;$('#status').textContent=j.status==='done'?'Done':(j.phase==='detecting'?`Detecting exit IPs… ${detected}/${j.total} (slow proxies can take minutes)`:j.phase==='checking'?`Looking up providers… ${j.completed}/${j.total}`:`Checking ${j.completed}/${j.total}…`);if(j.status==='done'||Date.now()-started>25*60*1000){clearInterval(timer);timer=null;$('#go').disabled=false;if(j.status!=='done')$('#status').textContent='Gave up after 25 minutes without a result - please run the check again.';}}catch(err){clearInterval(timer);timer=null;$('#go').disabled=false;$('#status').textContent=(err&&err.friendly)?err.message:('Lost this job ('+(err&&err.message?err.message:'network error')+') - please run the check again.');}},1000)}catch(e){clearInterval(timer);timer=null;$('#status').textContent=e.message;$('#go').disabled=false}};
+function submit(text,retry){
+ stopPoll();$('#go').disabled=true;$('#rows').innerHTML='';results=[];render();
+ $('#status').textContent=retry?'Server lost the job - restarting the check…':'Starting…';$('#count').textContent='';
+ (async()=>{try{
+  const r=await fetch('/api/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text})});
+  const d=await r.json();if(!r.ok)throw Error(d.error||'Failed');
+  started=Date.now();pollFails=0;poll(d.job_id,text);
+ }catch(e){stopPoll();$('#status').textContent=e.message;$('#go').disabled=false}})()
+}
+function poll(jid,text){
+ stopPoll();
+ timer=setInterval(async()=>{
+  try{
+   const q=await fetch('/api/job/'+jid);const j=await q.json();
+   if(!q.ok)throw Object.assign(new Error(q.status===404?'Job not found - the server restarted.':(j.error||('Job unavailable (HTTP '+q.status+')'))),{friendly:q.status===404,notFound:q.status===404});
+   pollFails=0;
+   results=(j.results||[]).filter(Boolean);render();
+   $('#count').textContent=`${j.completed}/${j.total} completed`;
+   const detected=results.filter(x=>x.status&&x.status!=='detecting').length;
+   $('#status').textContent=j.status==='done'?'Done':(j.phase==='detecting'?`Detecting exit IPs… ${detected}/${j.total} (slow proxies can take minutes)`:j.phase==='checking'?`Looking up providers… ${j.completed}/${j.total}`:`Checking ${j.completed}/${j.total}…`);
+   if(j.status==='done'||Date.now()-started>25*60*1000){stopPoll();$('#go').disabled=false;if(j.status!=='done')$('#status').textContent='Gave up after 25 minutes without a result - please run the check again.';}
+  }catch(err){
+   pollFails++;const limit=(err&&err.notFound)?20:5;
+   if(pollFails<=limit){$('#status').textContent=((err&&err.friendly)?err.message:'Connection lost')+' Retrying ('+pollFails+'/'+limit+')…';return}
+   stopPoll();
+   if(!autoRetried){autoRetried=true;$('#status').textContent='Could not reach the job - restarting the check automatically…';submit(text,true);return}
+   $('#go').disabled=false;
+   $('#status').textContent=((err&&err.friendly)?err.message:'Lost this job ('+(err&&err.message?err.message:'network error')+')')+' Please run the check again.';
+  }
+ },1000)
+}
+$('#go').onclick=()=>{const text=$('#input').value.trim();if(!text)return toast('Paste proxies first.');autoRetried=false;submit(text,false)};
 </script></body></html>

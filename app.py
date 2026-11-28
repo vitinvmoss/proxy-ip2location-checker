@@ -21,6 +21,12 @@ COOKIE = "proxy_checker_auth"
 MAX_AGE = 30 * 24 * 3600
 MAX_PROXIES = 20
 MAX_CONCURRENT = 4
+# Phase 1 only spawns curl subprocesses (cheap). With 20 slow residential
+# gateways, 4-wide detection could take ~10 minutes before any row resolved --
+# long enough for a phone browser to suspend polling and Render Free to sleep,
+# losing the job. Run detection wider; phase 3 keeps MAX_CONCURRENT because each
+# full check fans out into several provider threads.
+DETECT_CONCURRENT = 8
 
 JOBS = {}
 LOCK = threading.Lock()
@@ -142,7 +148,7 @@ def worker(job_id, lines):
     # is indistinguishable from being broken. The error is kept so failed
     # rows can explain WHY (gateway HTTP rejection vs timeout vs unreachable).
     exit_ips = [None] * len(lines)
-    with ThreadPoolExecutor(max_workers=MAX_CONCURRENT) as executor:
+    with ThreadPoolExecutor(max_workers=DETECT_CONCURRENT) as executor:
         future_map = {
             executor.submit(_detect_for_line, line): idx
             for idx, line in enumerate(lines)
