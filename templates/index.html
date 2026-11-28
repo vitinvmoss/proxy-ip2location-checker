@@ -78,13 +78,11 @@ async function poll(run){
  try{
   const job=await requestJson(run,'/api/job/'+run.id);
   if(activeRun!==run)return;
-  run.failures=0;results=(job.results||[]).filter(Boolean);render();
+  run.failures=0;results=(job.results||[]).filter(x=>x&&['online','failed'].includes(x.status));render();
   $('#count').textContent=`${job.completed}/${job.total} completed`;
   if(job.status==='done'){finishRun(run,'Done');return}
   if(job.status==='failed'){finishRun(run,job.error||'The check failed. Please try again.');return}
-  const detecting=results.filter(x=>x.status==='detecting').length;
-  const checking=results.filter(x=>x.status==='checking').length;
-  $('#status').textContent=`${job.completed}/${job.total} completed · ${detecting} detecting · ${checking} looking up providers`;
+  $('#status').textContent=`Checking ${job.completed}/${job.total}…`;
  }catch(error){
   if(activeRun!==run)return;
   if([401,404].includes(error.status)){finishRun(run,error.message);return}

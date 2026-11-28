@@ -41,6 +41,28 @@ const start={status:200,body:{job_id:'test',total:1}};
 const done={status:200,body:{status:'done',completed:1,total:1,results:[{proxy:'8.8.8.8',status:'online'}]}};
 const flush=()=>new Promise(resolve=>setImmediate(resolve));
 
+test('old results behavior hides unfinished proxies and adds completed rows',async()=>{
+ const h=harness([start,
+  {status:200,body:{status:'running',completed:0,total:2,results:[
+   {proxy:'first-proxy',status:'detecting'},
+   {proxy:'second-proxy',status:'checking'},
+  ]}},
+  {status:200,body:{status:'running',completed:1,total:2,results:[
+   {proxy:'first-proxy',status:'online'},
+   {proxy:'second-proxy',status:'checking'},
+  ]}},
+ ]);
+ await h.start();
+ assert.equal(h.element('#rows').innerHTML,'');
+ assert.match(h.element('#status').textContent,/Checking 0\/2/);
+ await h.tick(1000);await flush();
+ assert.match(h.element('#rows').innerHTML,/first-proxy/);
+ assert.doesNotMatch(h.element('#rows').innerHTML,/second-proxy|detecting|checking/);
+ assert.equal(h.element('#count').textContent,'1/2 completed');
+ assert.match(h.element('#status').textContent,/Checking 1\/2/);
+ h.clear();
+});
+
 test('missing in-memory job stops polling and unlocks the button',async()=>{
  const h=harness([start,{status:404,body:{error:'Job not found.'}}]);
  await h.start();
