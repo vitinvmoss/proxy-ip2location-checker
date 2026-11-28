@@ -4,6 +4,12 @@ FOCUSED ENGINE NOTICE
 ipquality/ip.sh is a patched copy of the upstream xykt/IPQuality script
 (script_version v2026-08-09, https://github.com/xykt/IPQuality).
 
+STATUS
+------
+The app does not execute ipquality/ip.sh anymore. Since the direct-lookup engine
+(commit 0a0f3b1) all lookups run through checker.py. The script and this patch
+record are retained in case the IPQuality engine is ever re-enabled.
+
 Upstream has no flag or built-in mechanism to skip the media-unlock,
 email, and DNSBL checks. Those modules are called unconditionally inside
 the check_IP() function, adding 100-155 seconds of wall-clock time per

@@ -674,7 +674,7 @@ def check_proxy(proxy_line, exit_ip=None):
     summary["usage"] = {"IP2LOCATION": summary["ip_type"]} if summary["ip_type"] else {}
     summary["scamalytics_risk"] = (scam or {}).get("risk")
     summary["lite_mode"] = False
-    summary["sources"] = "Scamalytics + IP2Location + IPinfo + Whoer (direct lookups, no relay)"
+    summary["sources"] = "Scamalytics + IP2Location + IPinfo + Whoer (direct lookups)"
     # whoer.com per-IP verdict and whoer.to MTU (proxy routes only).
     summary["whoer"] = {
         "proxy": (whoer or {}).get("proxy"),

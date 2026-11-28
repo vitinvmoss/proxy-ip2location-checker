@@ -1,6 +1,13 @@
 IPQuality integration notice
 
-This project references and interoperates with the open-source IPQuality project by xykt:
+This project was originally built around the open-source IPQuality project by xykt:
 https://github.com/xykt/IPQuality
 
-IPQuality is licensed under AGPL-3.0. This project does not bundle or modify the IPQuality shell script; it uses public data endpoints that the current IPQuality script itself calls, with provider/source labels shown in the UI.
+IPQuality is licensed under AGPL-3.0. This repository retains a patched copy of the
+upstream shell script at ipquality/ip.sh (see FOCUSED_ENGINE_NOTICE.txt for the
+exact patch record). The app no longer executes that script: since the
+direct-lookup engine (commit 0a0f3b1) all checks run through checker.py, which
+queries public data endpoints that the IPQuality script itself calls, with
+provider/source labels shown in the UI. The script is kept only in case the
+IPQuality engine is ever re-enabled; RELAY_BLOCK_NOTICE.txt documents why it was
+retired.
