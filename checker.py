@@ -18,8 +18,7 @@ import re
 import subprocess
 import time
 import urllib.parse
-import urllib.request
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 
 DETECT_TIMEOUT = 20          # seconds, per curl attempt through the proxy. Residential
                              # gateways can take ~10-15s to answer a CONNECT (success or an
@@ -27,6 +26,7 @@ DETECT_TIMEOUT = 20          # seconds, per curl attempt through the proxy. Resi
 DETECT_ATTEMPTS = 2          # attempts per proxy before labeling it dead (transient gateway
                              # errors do happen; retrying once rescues those at modest cost).
 DETECT_RETRY_DELAY = 3       # seconds between attempts
+DETECT_BUDGET = 45          # total wall-clock budget across endpoints and retries
 # Mixed HTTPS/HTTP chain: some gateways (observed on Geonode residential) refuse
 # CONNECT tunneling (HTTP 561) for certain sessions while still forwarding plain
 # HTTP GET requests for those same sessions, so detection must not rely on
@@ -35,6 +35,7 @@ DETECT_RETRY_DELAY = 3       # seconds between attempts
 DETECT_ENDPOINTS = ("https://ipinfo.io/ip", "http://icanhazip.com", "http://api.ipify.org")
 
 LOOKUP_TIMEOUT = 15          # seconds, per direct provider lookup
+LOOKUP_HARD_CAP = 35         # whole provider phase, including Whoer's two requests
 WHOER_TIMEOUT = 15           # seconds, per whoer.to fetch through the proxy
 
 UA = (
@@ -204,7 +205,8 @@ def _curl_through_proxy(purl, url, timeout=DETECT_TIMEOUT):
     """
     try:
         completed = subprocess.run(
-            ["curl", "-sS", "-x", purl, "--max-time", str(timeout), url],
+            ["curl", "-sS", "--fail", "--noproxy", "", "-x", purl,
+             "--max-time", str(timeout), url],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -259,22 +261,42 @@ def detect_exit_ip(purl):
     failed. The retry rides out one-off gateway blips.
     """
     last_error = None
+    deadline = time.monotonic() + DETECT_BUDGET
     for attempt in range(1, DETECT_ATTEMPTS + 1):
         for endpoint in DETECT_ENDPOINTS:
-            text, error = _curl_through_proxy(purl, endpoint)
-            if text and (_IPV4_RE.match(text) or _IPV6_RE.match(text)):
-                return text, None
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None, describe_detect_error(last_error or "timed out")
+            text, error = _curl_through_proxy(
+                purl, endpoint, timeout=min(DETECT_TIMEOUT, remaining)
+            )
+            ip = parse_bare_ip(text) if text else None
+            if ip:
+                return ip, None
             if error:
                 last_error = error
         if attempt < DETECT_ATTEMPTS:
-            time.sleep(DETECT_RETRY_DELAY)
+            time.sleep(min(DETECT_RETRY_DELAY, max(0, deadline - time.monotonic())))
     return None, describe_detect_error(last_error)
 
 
-def _fetch(url):
-    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "*/*"})
-    with urllib.request.urlopen(req, timeout=LOOKUP_TIMEOUT) as resp:
-        return resp.read().decode("utf-8", errors="replace")
+def _fetch(url, headers=None):
+    # curl bounds DNS, connection, TLS and the complete response body. urllib's
+    # socket timeout does not bound DNS or a server slowly streaming its body.
+    command = [
+        "curl", "-sS", "--fail", "--location", "--compressed",
+        "--max-time", str(LOOKUP_TIMEOUT), "--user-agent", UA,
+    ]
+    for name, value in (headers or {"Accept": "*/*"}).items():
+        command.extend(["--header", f"{name}: {value}"])
+    completed = subprocess.run(
+        command + [url], capture_output=True, timeout=LOOKUP_TIMEOUT + 2,
+        check=False,
+    )
+    if completed.returncode:
+        error = completed.stderr.decode("utf-8", errors="replace").strip()
+        raise ValueError(sanitize_error(error or f"curl exit {completed.returncode}"))
+    return completed.stdout.decode("utf-8", errors="replace")
 
 
 def _lookup_ipinfo(ip):
@@ -423,17 +445,14 @@ def _bool_or_none(value):
 def _whoer_api(path, ip):
     """Call whoer.com's own JSON API and return its `data` object."""
     url = "https://whoer.com/api_v1/" + path + "?" + urllib.parse.urlencode({"ip": ip})
-    req = urllib.request.Request(
+    body = json.loads(_fetch(
         url,
         headers={
-            "User-Agent": UA,
             "Accept": "application/json",
             "Referer": "https://whoer.com/",
             "Origin": "https://whoer.com",
         },
-    )
-    with urllib.request.urlopen(req, timeout=LOOKUP_TIMEOUT) as resp:
-        body = json.loads(resp.read().decode("utf-8", errors="replace"))
+    ))
     if not isinstance(body, dict) or body.get("code") != 200:
         raise ValueError(f"whoer.com {path} returned an error")
     data = body.get("data")
@@ -506,6 +525,15 @@ def _safe(fn, arg):
         return None, sanitize_error(exc)
 
 
+def _await_lookup(future, deadline):
+    try:
+        return future.result(timeout=max(0, deadline - time.monotonic()))
+    except FuturesTimeoutError:
+        return None, f"Provider lookup exceeded {LOOKUP_HARD_CAP}s limit."
+    except Exception as exc:
+        return None, sanitize_error(exc)
+
+
 def _ip_type(ip2):
     if not ip2:
         return None
@@ -549,17 +577,23 @@ def check_proxy(proxy_line, exit_ip=None):
 
     # The whoer.to fetch only makes sense when there is a proxy to travel
     # through; a bare IP line has no route, so it is skipped there.
-    with ThreadPoolExecutor(max_workers=5) as pool:
+    pool = ThreadPoolExecutor(max_workers=5)
+    deadline = time.monotonic() + LOOKUP_HARD_CAP
+    try:
         f_ipinfo = pool.submit(_safe, _lookup_ipinfo, exit_ip)
         f_scam = pool.submit(_safe, _lookup_scamalytics, exit_ip)
         f_ip2 = pool.submit(_safe, _lookup_ip2location, exit_ip)
         f_whoer = pool.submit(_safe, _lookup_whoer_ip, exit_ip)
         f_live = pool.submit(_safe, _whoer_live, proxy_url(proxy)) if proxy else None
-        ipinfo, ipinfo_err = f_ipinfo.result()
-        scam, scam_err = f_scam.result()
-        ip2, ip2_err = f_ip2.result()
-        whoer, whoer_err = f_whoer.result()
-        live, live_err = f_live.result() if f_live else (None, None)
+        ipinfo, ipinfo_err = _await_lookup(f_ipinfo, deadline)
+        scam, scam_err = _await_lookup(f_scam, deadline)
+        ip2, ip2_err = _await_lookup(f_ip2, deadline)
+        whoer, whoer_err = _await_lookup(f_whoer, deadline)
+        live, live_err = _await_lookup(f_live, deadline) if f_live else (None, None)
+    finally:
+        # The underlying curl processes also have hard timeouts; a late lookup
+        # must not hold the results page open while its subprocess exits.
+        pool.shutdown(wait=False, cancel_futures=True)
 
     mtu = live.get("mtu") if live else None
 

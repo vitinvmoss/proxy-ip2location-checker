@@ -8,11 +8,12 @@ import secrets
 import threading
 import copy
 import uuid
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 
 from checker import check_proxy, detect_exit_ip, parse_proxy, parse_bare_ip, proxy_url, sanitize_error
 
 app = Flask(__name__)
+app.logger.setLevel("INFO")
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 
 SECRET = os.environ.get("FLASK_SECRET_KEY", "").strip() or secrets.token_urlsafe(48)
@@ -21,6 +22,7 @@ COOKIE = "proxy_checker_auth"
 MAX_AGE = 30 * 24 * 3600
 MAX_PROXIES = 20
 MAX_CONCURRENT = 4
+MAX_DETECT_CONCURRENT = 8
 
 JOBS = {}
 LOCK = threading.Lock()
@@ -99,127 +101,92 @@ def index():
 
 
 def worker(job_id, lines):
-    with LOCK:
-        JOBS[job_id]["status"] = "running"
-        JOBS[job_id]["results"] = [None] * len(lines)
+    started = time.monotonic()
 
-    completed_count = 0
-
-    def bump():
-        nonlocal completed_count
-        completed_count += 1
-        JOBS[job_id]["completed"] = completed_count
-
-    # Phase 1: exit-IP detection for every proxy (also acts as the fail-fast
-    # pre-flight: dead or rejected proxies die here instead of occupying a
-    # full check slot). The error is kept so failed rows can explain WHY
-    # (gateway HTTP rejection vs timeout vs unreachable) instead of showing
-    # one generic message.
-    exit_ips = [None] * len(lines)
-    detect_errors = [None] * len(lines)
-    with ThreadPoolExecutor(max_workers=MAX_CONCURRENT) as executor:
-        future_map = {
-            executor.submit(_detect_for_line, line): idx
-            for idx, line in enumerate(lines)
-        }
-        for future in as_completed(future_map):
-            idx = future_map[future]
-            try:
-                ip, error = future.result()
-                exit_ips[idx] = ip
-                detect_errors[idx] = error
-            except Exception:
-                exit_ips[idx] = None
-
-    # Phase 2: group proxies sharing the same exit IP. The first member of
-    # each group gets the full check; the rest get its result cloned, so
-    # identical exit IPs are never checked twice in a job.
-    primaries = {}   # exit_ip -> index of the proxy that will be fully checked
-    clone_map = {}   # idx -> primary idx
-    for idx, ip in enumerate(exit_ips):
-        if ip is None:
-            continue
-        if ip in primaries:
-            clone_map[idx] = primaries[ip]
-        else:
-            primaries[ip] = idx
-
-    for idx, ip in enumerate(exit_ips):
-        if ip is None:
-            proxy, parse_error = parse_proxy(lines[idx])
-            detect_error = detect_errors[idx]
-            message = parse_error
-            if not message:
-                message = (
-                    f"Detection failed: {detect_error}."
-                    if detect_error
-                    else "Proxy unreachable (no exit IP returned)."
-                )
-            with LOCK:
-                JOBS[job_id]["results"][idx] = {
-                    "index": idx,
-                    "proxy": lines[idx],
-                    "status": "failed",
-                    "error": message,
-                    "summary": None,
-                    "ipquality_status": None,
-                }
-                bump()
-
-    # Phase 3: full check for each unique exit IP.
-    primary_results = {}
-    with ThreadPoolExecutor(max_workers=MAX_CONCURRENT) as executor:
-        future_map = {
-            executor.submit(check_proxy, lines[p_idx], exit_ip): (p_idx, exit_ip)
-            for exit_ip, p_idx in primaries.items()
-        }
-        for future in as_completed(future_map):
-            p_idx, exit_ip = future_map[future]
-            try:
-                result = future.result()
-            except Exception as exc:
-                result = {"status": "failed", "error": sanitize_error(exc)}
-            result.update({
-                "index": p_idx,
-                "proxy": lines[p_idx],
-                "summary": result.get("summary"),
-                # The direct engine either answers or doesn't per provider;
-                # there is no relay/lite-mode state anymore.
-                "ipquality_status": "complete" if result.get("status") == "online" else None,
-                "deduplicated": False,
-            })
-            primary_results[exit_ip] = result
-            with LOCK:
-                JOBS[job_id]["results"][p_idx] = result
-                bump()
-
-    # Phase 4: clone primary results onto proxies that share the same exit IP.
-    for idx, p_idx in clone_map.items():
-        source = primary_results.get(exit_ips[p_idx])
-        if source is None:
-            clone = {
-                "index": idx,
-                "proxy": lines[idx],
-                "status": "failed",
-                "error": "Primary check for this exit IP failed.",
-                "summary": None,
-                "ipquality_status": None,
-            }
-        else:
-            clone = copy.deepcopy(source)
-            clone["index"] = idx
-            clone["proxy"] = lines[idx]
-            clone["deduplicated"] = True
-            clone["same_exit_ip_as"] = lines[p_idx]
-            if clone.get("summary"):
-                clone["summary"] = dict(clone["summary"])
-                clone["summary"]["deduplicated_from"] = lines[p_idx]
+    def finish(idx, result, primary=None):
+        row = copy.deepcopy(result)
+        row.update(index=idx, proxy=lines[idx],
+                   ipquality_status="complete" if result.get("status") == "online" else None,
+                   deduplicated=primary is not None and primary != idx)
+        row.setdefault("summary", None)
+        if row["deduplicated"]:
+            row["same_exit_ip_as"] = lines[primary]
+            if row.get("summary"):
+                row["summary"]["deduplicated_from"] = lines[primary]
         with LOCK:
-            JOBS[job_id]["results"][idx] = clone
-            bump()
+            job = JOBS.get(job_id)
+            if job and job["results"][idx]["status"] not in {"online", "failed"}:
+                job["results"][idx] = row
+                job["completed"] += 1
+                app.logger.info("Job %s progress %s/%s", job_id, job["completed"], job["total"])
+                if row.get("error"):
+                    app.logger.warning("Job %s entry %s failed: %s", job_id, idx + 1,
+                                       sanitize_error(row["error"]))
 
-    with LOCK:
-        JOBS[job_id]["status"] = "done"
+    try:
+        with LOCK:
+            if job_id not in JOBS:
+                return
+            JOBS[job_id]["status"] = "running"
+        # A fast proxy can finish while another is still detecting. Separate
+        # pools prevent slow detection from occupying every provider slot.
+        with ThreadPoolExecutor(max_workers=MAX_DETECT_CONCURRENT) as detectors, \
+                ThreadPoolExecutor(max_workers=MAX_CONCURRENT) as checkers:
+            pending = {detectors.submit(_detect_for_line, line): ("detect", idx)
+                       for idx, line in enumerate(lines)}
+            groups = {}
+            while pending:
+                done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                for future in done:
+                    kind, key = pending.pop(future)
+                    if kind == "detect":
+                        idx = key
+                        try:
+                            ip, error = future.result()
+                        except Exception as exc:
+                            ip, error = None, sanitize_error(exc)
+                        if not ip:
+                            _, parse_error = parse_proxy(lines[idx])
+                            message = (f"Detection failed: {error}." if error else
+                                       parse_error or "Proxy unreachable (no exit IP returned).")
+                            finish(idx, {"status": "failed", "error": message})
+                            continue
+                        with LOCK:
+                            job = JOBS.get(job_id)
+                            if not job:
+                                return
+                            job["results"][idx].update(status="checking", summary={"ip": ip})
+                        if ip not in groups:
+                            groups[ip] = {"primary": idx, "members": [], "result": None}
+                            pending[checkers.submit(check_proxy, lines[idx], ip)] = ("check", ip)
+                        group = groups[ip]
+                        group["members"].append(idx)
+                        if group["result"] is not None:
+                            finish(idx, group["result"], group["primary"])
+                    else:
+                        group = groups[key]
+                        try:
+                            result = future.result()
+                        except Exception as exc:
+                            result = {"status": "failed", "error": sanitize_error(exc)}
+                        group["result"] = result
+                        for idx in group["members"]:
+                            finish(idx, result, group["primary"])
+        with LOCK:
+            if job_id in JOBS:
+                JOBS[job_id]["status"] = "done"
+        app.logger.info("Job %s done in %.1fs", job_id, time.monotonic() - started)
+    except Exception as exc:
+        # Never strand a job as running when its coordinator fails.
+        message = "Check stopped: " + sanitize_error(exc)
+        with LOCK:
+            job = JOBS.get(job_id)
+            if job:
+                for row in job["results"]:
+                    if row["status"] not in {"online", "failed"}:
+                        row.update(status="failed", error=message)
+                job.update(status="failed", error=message, completed=len(lines))
+        app.logger.error("Job %s coordinator failed: %s", job_id, sanitize_error(exc))
 
 
 def _detect_for_line(line):
@@ -257,12 +224,16 @@ def start_job():
     with LOCK:
         JOBS[job_id] = {
             "status": "queued",
-            "results": [],
+            "results": [
+                {"index": idx, "proxy": line, "status": "detecting", "summary": None}
+                for idx, line in enumerate(lines)
+            ],
             "completed": 0,
             "total": len(lines),
             "created": time.time(),
         }
 
+    app.logger.info("Job %s started with %s entries", job_id, len(lines))
     threading.Thread(target=worker, args=(job_id, lines), daemon=True).start()
     return jsonify(job_id=job_id, total=len(lines))
 
@@ -270,10 +241,12 @@ def start_job():
 @app.get("/api/job/<job_id>")
 def get_job(job_id):
     with LOCK:
-        job = JOBS.get(job_id)
+        job = copy.deepcopy(JOBS.get(job_id))
     if not job:
         return jsonify(error="Job not found."), 404
-    return jsonify(job)
+    response = jsonify(job)
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @app.post("/api/clear")
@@ -281,7 +254,8 @@ def clear_jobs():
     cutoff = time.time() - 3600
     with LOCK:
         for job_id in list(JOBS):
-            if JOBS[job_id].get("created", 0) < cutoff:
+            if (JOBS[job_id].get("created", 0) < cutoff
+                    and JOBS[job_id].get("status") in {"done", "failed"}):
                 JOBS.pop(job_id, None)
     return jsonify(ok=True)
 
