@@ -15,11 +15,37 @@ time from ~55-120s to a few seconds.
 
 import json
 import re
+import socket
 import subprocess
 import time
 import urllib.parse
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
+
+# Prefer IPv4 when a hostname has both A and AAAA records.
+#
+# socket.create_connection() tries addresses in getaddrinfo() order, one at a
+# time, and applies the whole socket timeout to EACH. On networks that
+# black-hole IPv6 (common on mobile/captive Wi-Fi: the route exists but the
+# packets vanish) every AAAA attempt therefore burns the full timeout before
+# IPv4 is even tried -- measured here: www.ip2location.com returns 3 Cloudflare
+# AAAA first, so each lookup wasted 3 x 15s = 45s and tripped the hard cap,
+# while curl (which races both families) answered in 1.2s. Reordering keeps
+# AAAA as a fallback, so IPv6-only hosts are completely unaffected; this only
+# changes which family is *tried first*.
+_orig_getaddrinfo = socket.getaddrinfo
+
+
+def _getaddrinfo_ipv4_first(host, port, family=0, type=0, proto=0, flags=0):
+    res = _orig_getaddrinfo(host, port, family, type, proto, flags)
+    if (len(res) > 1
+            and any(r[0] == socket.AF_INET for r in res)
+            and any(r[0] == socket.AF_INET6 for r in res)):
+        res = sorted(res, key=lambda r: 0 if r[0] == socket.AF_INET else 1)
+    return res
+
+
+socket.getaddrinfo = _getaddrinfo_ipv4_first
 
 DETECT_TIMEOUT = 20          # seconds, per curl attempt through the proxy. Residential
                              # gateways can take ~10-15s to answer a CONNECT (success or an
@@ -34,7 +60,15 @@ DETECT_RETRY_DELAY = 3       # seconds between attempts
 # <1s for healthy sessions; the HTTP endpoints rescue the CONNECT-refused ones.
 DETECT_ENDPOINTS = ("https://ipinfo.io/ip", "http://icanhazip.com", "http://api.ipify.org")
 
-LOOKUP_TIMEOUT = 15          # seconds, per direct provider lookup
+LOOKUP_TIMEOUT = 15          # seconds, per direct provider lookup (urlopen timeout)
+LOOKUP_HARD_CAP = 30         # seconds, wall-clock ceiling for ONE lookup, period.
+                             # urlopen's timeout only bounds socket ops AFTER DNS, and
+                             # connect() applies it PER ADDRESS, so a black-holed SYN
+                             # (e.g. a provider silently dropping connections from a
+                             # datacenter IP) can sit in connect() for many multiples
+                             # of LOOKUP_TIMEOUT. Without this cap a single stalled
+                             # provider hung check_proxy() and froze the whole job at
+                             # phase 3 with completed stuck at 0.
 WHOER_TIMEOUT = 15           # seconds, per whoer.to fetch through the proxy
 
 UA = (
@@ -506,6 +540,22 @@ def _safe(fn, arg):
         return None, sanitize_error(exc)
 
 
+def _await(future, deadline):
+    """Wait for a lookup until the shared deadline -- never forever.
+
+    Returns (value, error) like _safe. On timeout the underlying thread may
+    still be blocked inside DNS/connect; it returns on its own once the
+    socket gives up, so we simply stop waiting for it (shutdown(wait=False))
+    instead of letting it hold the whole job hostage.
+    """
+    try:
+        return future.result(timeout=max(0.0, deadline - time.monotonic()))
+    except FuturesTimeoutError:
+        return None, f"lookup exceeded {LOOKUP_HARD_CAP}s hard cap"
+    except Exception as exc:
+        return None, sanitize_error(exc)
+
+
 def _ip_type(ip2):
     if not ip2:
         return None
@@ -549,17 +599,25 @@ def check_proxy(proxy_line, exit_ip=None):
 
     # The whoer.to fetch only makes sense when there is a proxy to travel
     # through; a bare IP line has no route, so it is skipped there.
-    with ThreadPoolExecutor(max_workers=5) as pool:
+    # Lookups run in parallel under ONE shared wall-clock deadline (see
+    # LOOKUP_HARD_CAP): a stalled provider may delay the check by at most
+    # that cap, never indefinitely.
+    pool = ThreadPoolExecutor(max_workers=5)
+    try:
         f_ipinfo = pool.submit(_safe, _lookup_ipinfo, exit_ip)
         f_scam = pool.submit(_safe, _lookup_scamalytics, exit_ip)
         f_ip2 = pool.submit(_safe, _lookup_ip2location, exit_ip)
         f_whoer = pool.submit(_safe, _lookup_whoer_ip, exit_ip)
         f_live = pool.submit(_safe, _whoer_live, proxy_url(proxy)) if proxy else None
-        ipinfo, ipinfo_err = f_ipinfo.result()
-        scam, scam_err = f_scam.result()
-        ip2, ip2_err = f_ip2.result()
-        whoer, whoer_err = f_whoer.result()
-        live, live_err = f_live.result() if f_live else (None, None)
+        deadline = time.monotonic() + LOOKUP_HARD_CAP
+        ipinfo, ipinfo_err = _await(f_ipinfo, deadline)
+        scam, scam_err = _await(f_scam, deadline)
+        ip2, ip2_err = _await(f_ip2, deadline)
+        whoer, whoer_err = _await(f_whoer, deadline)
+        live, live_err = (_await(f_live, deadline) if f_live else (None, None))
+    finally:
+        # wait=False: never block the job on a lookup stuck in DNS/connect.
+        pool.shutdown(wait=False, cancel_futures=True)
 
     mtu = live.get("mtu") if live else None
 

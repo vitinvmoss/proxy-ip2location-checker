@@ -99,24 +99,49 @@ def index():
 
 
 def worker(job_id, lines):
+    def finish_row(idx, row):
+        """Publish one finished row and count it.
+
+        Every write goes through here so `completed` can never drift from the
+        rows the UI sees, and so a job that was cleaned up mid-run (rather
+        than a vanished job_id) cannot raise inside this thread and leave the
+        job frozen at "running" forever.
+        """
+        with LOCK:
+            job = JOBS.get(job_id)
+            if job is None:
+                return
+            job["results"][idx] = row
+            job["completed"] += 1
+
+    def mark_failed(idx, message):
+        finish_row(idx, {
+            "index": idx,
+            "proxy": lines[idx],
+            "status": "failed",
+            "error": message,
+            "summary": None,
+            "ipquality_status": None,
+        })
+
     with LOCK:
-        JOBS[job_id]["status"] = "running"
-        JOBS[job_id]["results"] = [None] * len(lines)
-
-    completed_count = 0
-
-    def bump():
-        nonlocal completed_count
-        completed_count += 1
-        JOBS[job_id]["completed"] = completed_count
+        job = JOBS.get(job_id)
+        if job is None:
+            return
+        job["status"] = "running"
+        job["phase"] = "detecting"
 
     # Phase 1: exit-IP detection for every proxy (also acts as the fail-fast
     # pre-flight: dead or rejected proxies die here instead of occupying a
-    # full check slot). The error is kept so failed rows can explain WHY
-    # (gateway HTTP rejection vs timeout vs unreachable) instead of showing
-    # one generic message.
+    # full check slot). Each row is published the moment ITS OWN detection
+    # finishes: dead proxies are marked failed + counted right away, live ones
+    # move to "checking". Publishing per-row (instead of only after the whole
+    # pass) keeps the table and the counter moving for slow batches -- 20
+    # residential proxies at 4 concurrent can spend minutes in this phase,
+    # and with the old code the UI sat at a blank 0/20 the entire time, which
+    # is indistinguishable from being broken. The error is kept so failed
+    # rows can explain WHY (gateway HTTP rejection vs timeout vs unreachable).
     exit_ips = [None] * len(lines)
-    detect_errors = [None] * len(lines)
     with ThreadPoolExecutor(max_workers=MAX_CONCURRENT) as executor:
         future_map = {
             executor.submit(_detect_for_line, line): idx
@@ -126,10 +151,22 @@ def worker(job_id, lines):
             idx = future_map[future]
             try:
                 ip, error = future.result()
-                exit_ips[idx] = ip
-                detect_errors[idx] = error
-            except Exception:
-                exit_ips[idx] = None
+            except Exception as exc:
+                ip, error = None, sanitize_error(exc)
+            exit_ips[idx] = ip
+            if ip is None:
+                _proxy, parse_error = parse_proxy(lines[idx])
+                message = parse_error or (
+                    f"Detection failed: {error}."
+                    if error
+                    else "Proxy unreachable (no exit IP returned)."
+                )
+                mark_failed(idx, message)
+            else:
+                with LOCK:
+                    job = JOBS.get(job_id)
+                    if job is not None and job["results"][idx]:
+                        job["results"][idx]["status"] = "checking"
 
     # Phase 2: group proxies sharing the same exit IP. The first member of
     # each group gets the full check; the rest get its result cloned, so
@@ -144,29 +181,13 @@ def worker(job_id, lines):
         else:
             primaries[ip] = idx
 
-    for idx, ip in enumerate(exit_ips):
-        if ip is None:
-            proxy, parse_error = parse_proxy(lines[idx])
-            detect_error = detect_errors[idx]
-            message = parse_error
-            if not message:
-                message = (
-                    f"Detection failed: {detect_error}."
-                    if detect_error
-                    else "Proxy unreachable (no exit IP returned)."
-                )
-            with LOCK:
-                JOBS[job_id]["results"][idx] = {
-                    "index": idx,
-                    "proxy": lines[idx],
-                    "status": "failed",
-                    "error": message,
-                    "summary": None,
-                    "ipquality_status": None,
-                }
-                bump()
-
     # Phase 3: full check for each unique exit IP.
+    with LOCK:
+        job = JOBS.get(job_id)
+        if job is None:
+            return
+        job["phase"] = "checking"
+
     primary_results = {}
     with ThreadPoolExecutor(max_workers=MAX_CONCURRENT) as executor:
         future_map = {
@@ -189,9 +210,7 @@ def worker(job_id, lines):
                 "deduplicated": False,
             })
             primary_results[exit_ip] = result
-            with LOCK:
-                JOBS[job_id]["results"][p_idx] = result
-                bump()
+            finish_row(p_idx, result)
 
     # Phase 4: clone primary results onto proxies that share the same exit IP.
     for idx, p_idx in clone_map.items():
@@ -214,12 +233,14 @@ def worker(job_id, lines):
             if clone.get("summary"):
                 clone["summary"] = dict(clone["summary"])
                 clone["summary"]["deduplicated_from"] = lines[p_idx]
-        with LOCK:
-            JOBS[job_id]["results"][idx] = clone
-            bump()
+        finish_row(idx, clone)
 
     with LOCK:
-        JOBS[job_id]["status"] = "done"
+        job = JOBS.get(job_id)
+        if job is None:
+            return
+        job["status"] = "done"
+        job["phase"] = "done"
 
 
 def _detect_for_line(line):
@@ -257,7 +278,20 @@ def start_job():
     with LOCK:
         JOBS[job_id] = {
             "status": "queued",
-            "results": [],
+            "phase": "queued",
+            # Prefill one visible row per proxy so the table is never blank
+            # while phase 1 runs (rows are replaced in place as they finish).
+            "results": [
+                {
+                    "index": idx,
+                    "proxy": line,
+                    "status": "detecting",
+                    "error": None,
+                    "summary": None,
+                    "ipquality_status": None,
+                }
+                for idx, line in enumerate(lines)
+            ],
             "completed": 0,
             "total": len(lines),
             "created": time.time(),
