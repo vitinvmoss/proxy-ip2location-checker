@@ -20,19 +20,19 @@ KEEPALIVE / RENDER FREE
 Render Free suspends a service after ~15 minutes without inbound requests. Jobs
 live in memory, so a suspended instance loses any in-flight job and cold-starts on
 the next visit. While you are actively using the app, the status polling itself
-sends a request every second and keeps the instance awake — the keepalive only
-matters for idle periods.
-The included workflow asks GitHub to ping /healthz every 10 minutes, but GitHub
-Actions scheduling has been observed firing only a few times per day despite that
-cron, so treat cold starts as normal. When a job is lost this way the UI says so
-("the server restarted, please run again") instead of freezing.
+sends a request every second and keeps the instance awake, so no keepalive is
+needed during a session; it only matters for idle periods.
+There is deliberately no keepalive workflow anymore: the previous GitHub Actions
+one was observed firing only a few times a day despite a */10 cron (unreliable),
+and GitHub warns it auto-disables schedules in inactive repos. Cold starts are
+therefore normal — when a job is lost to one, the UI says so ("the server
+restarted, please run again") instead of freezing.
 Render grants 750 free instance hours per workspace per calendar month; a
 continuously running single service is roughly 744 hours/month, so always-on
 leaves almost no headroom for other free services.
-Your options:
-  - Delete .github/workflows/keepalive.yml to accept cold starts.
+Your options if you want the service always ready:
   - Use an external uptime monitor (e.g. UptimeRobot free tier, 5-minute checks)
-    for reliable wake-ups — more reliable than GitHub cron.
+    hitting /healthz — far more reliable than GitHub cron.
   - A paid Render instance is the clean way to get an always-on service.
 
 ENVIRONMENT VARIABLES (RENDER)
