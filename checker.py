@@ -15,37 +15,11 @@ time from ~55-120s to a few seconds.
 
 import json
 import re
-import socket
 import subprocess
 import time
 import urllib.parse
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
-
-# Prefer IPv4 when a hostname has both A and AAAA records.
-#
-# socket.create_connection() tries addresses in getaddrinfo() order, one at a
-# time, and applies the whole socket timeout to EACH. On networks that
-# black-hole IPv6 (common on mobile/captive Wi-Fi: the route exists but the
-# packets vanish) every AAAA attempt therefore burns the full timeout before
-# IPv4 is even tried -- measured here: www.ip2location.com returns 3 Cloudflare
-# AAAA first, so each lookup wasted 3 x 15s = 45s and tripped the hard cap,
-# while curl (which races both families) answered in 1.2s. Reordering keeps
-# AAAA as a fallback, so IPv6-only hosts are completely unaffected; this only
-# changes which family is *tried first*.
-_orig_getaddrinfo = socket.getaddrinfo
-
-
-def _getaddrinfo_ipv4_first(host, port, family=0, type=0, proto=0, flags=0):
-    res = _orig_getaddrinfo(host, port, family, type, proto, flags)
-    if (len(res) > 1
-            and any(r[0] == socket.AF_INET for r in res)
-            and any(r[0] == socket.AF_INET6 for r in res)):
-        res = sorted(res, key=lambda r: 0 if r[0] == socket.AF_INET else 1)
-    return res
-
-
-socket.getaddrinfo = _getaddrinfo_ipv4_first
+from concurrent.futures import ThreadPoolExecutor
 
 DETECT_TIMEOUT = 20          # seconds, per curl attempt through the proxy. Residential
                              # gateways can take ~10-15s to answer a CONNECT (success or an
@@ -60,15 +34,7 @@ DETECT_RETRY_DELAY = 3       # seconds between attempts
 # <1s for healthy sessions; the HTTP endpoints rescue the CONNECT-refused ones.
 DETECT_ENDPOINTS = ("https://ipinfo.io/ip", "http://icanhazip.com", "http://api.ipify.org")
 
-LOOKUP_TIMEOUT = 15          # seconds, per direct provider lookup (urlopen timeout)
-LOOKUP_HARD_CAP = 30         # seconds, wall-clock ceiling for ONE lookup, period.
-                             # urlopen's timeout only bounds socket ops AFTER DNS, and
-                             # connect() applies it PER ADDRESS, so a black-holed SYN
-                             # (e.g. a provider silently dropping connections from a
-                             # datacenter IP) can sit in connect() for many multiples
-                             # of LOOKUP_TIMEOUT. Without this cap a single stalled
-                             # provider hung check_proxy() and froze the whole job at
-                             # phase 3 with completed stuck at 0.
+LOOKUP_TIMEOUT = 15          # seconds, per direct provider lookup
 WHOER_TIMEOUT = 15           # seconds, per whoer.to fetch through the proxy
 
 UA = (
@@ -446,6 +412,20 @@ _WHOER_VPN_CELL_RE = re.compile(
 _WHOER_MTU_RE = re.compile(r"\bMTU\s+(\d{2,5})\b", re.IGNORECASE)
 
 
+def _nuxt_value(payload, key):
+    """Resolve one key inside whoer.com's __NUXT_DATA__ JSON array."""
+    for node in payload:
+        if isinstance(node, dict) and key in node:
+            value = node[key]
+            if isinstance(value, int) and 0 <= value < len(payload):
+                value = payload[value]
+            if isinstance(value, list) and len(value) == 2 and isinstance(value[1], int) \
+                    and 0 <= value[1] < len(payload):
+                value = payload[value[1]]
+            return value
+    return None
+
+
 def _bool_or_none(value):
     if isinstance(value, bool):
         return value
@@ -454,58 +434,30 @@ def _bool_or_none(value):
     return None
 
 
-def _whoer_api(path, ip):
-    """Call whoer.com's own JSON API and return its `data` object."""
-    url = "https://whoer.com/api_v1/" + path + "?" + urllib.parse.urlencode({"ip": ip})
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": UA,
-            "Accept": "application/json",
-            "Referer": "https://whoer.com/",
-            "Origin": "https://whoer.com",
-        },
-    )
-    with urllib.request.urlopen(req, timeout=LOOKUP_TIMEOUT) as resp:
-        body = json.loads(resp.read().decode("utf-8", errors="replace"))
-    if not isinstance(body, dict) or body.get("code") != 200:
-        raise ValueError(f"whoer.com {path} returned an error")
-    data = body.get("data")
-    return data if isinstance(data, dict) else {}
-
-
 def _lookup_whoer_ip(ip):
-    """whoer.com per-IP lookup: the "Proxy: Yes/No" verdict the site shows.
+    """whoer.com per-IP lookup: proxy yes/no (plus VPN / blacklist / ISP score).
 
-    whoer.com renders that verdict client-side from its /ip/riskip endpoint:
-    the page shows "Yes" exactly when risk_score > 0. The server-rendered
-    __NUXT_DATA__ payload also carries an `is_public_proxy` flag, but it is
-    hard-coded false for every IP, so reading it reports "No" everywhere.
+    whoer.com is a Nuxt app whose server-rendered __NUXT_DATA__ payload carries
+    the same flags the page renders, so no browser or JS is needed.
     """
-    risk = _whoer_api("ip/riskip", ip)
-    score = risk.get("risk_score")
-    if not isinstance(score, (int, float)) or isinstance(score, bool):
-        raise ValueError("no proxy verdict returned by whoer.com")
-
-    # Everything below is cosmetic detail for the details modal; if it fails
-    # the primary verdict above still stands.
-    info = {}
+    html = _fetch(f"https://whoer.com/ip/{ip}/")
+    m = re.search(r'id="__NUXT_DATA__"[^>]*>(\[.*?\])</script>', html, re.DOTALL)
+    if not m:
+        raise ValueError("whoer.com page did not contain the expected data payload")
     try:
-        info = _whoer_api("index/index", ip).get("ip") or {}
-    except Exception:
-        pass
-    if not isinstance(info, dict):
-        info = {}
+        payload = json.loads(m.group(1))
+    except ValueError as exc:
+        raise ValueError("whoer.com data payload was not valid JSON") from exc
 
+    proxy = _bool_or_none(_nuxt_value(payload, "is_public_proxy"))
+    if proxy is None:
+        raise ValueError("no proxy verdict found on whoer.com page")
     return {
-        "proxy": score > 0,
-        "risk_score": score,
-        "proxy_brands": risk.get("proxy_brands") or [],
-        "risk_evidence": risk.get("risk_evidence") or [],
-        "anonymous_vpn": _bool_or_none(info.get("is_anonymous_vpn")),
-        "blacklisted": _bool_or_none(info.get("is_route_ip_black_list")),
-        "isp_score": info.get("isp_score"),
-        "isp": info.get("isp"),
+        "proxy": proxy,
+        "anonymous_vpn": _bool_or_none(_nuxt_value(payload, "is_anonymous_vpn")),
+        "blacklisted": _bool_or_none(_nuxt_value(payload, "is_route_ip_black_list")),
+        "isp_score": _nuxt_value(payload, "isp_score"),
+        "isp": _nuxt_value(payload, "isp"),
     }
 
 
@@ -536,22 +488,6 @@ def _whoer_live(purl):
 def _safe(fn, arg):
     try:
         return fn(arg), None
-    except Exception as exc:
-        return None, sanitize_error(exc)
-
-
-def _await(future, deadline):
-    """Wait for a lookup until the shared deadline -- never forever.
-
-    Returns (value, error) like _safe. On timeout the underlying thread may
-    still be blocked inside DNS/connect; it returns on its own once the
-    socket gives up, so we simply stop waiting for it (shutdown(wait=False))
-    instead of letting it hold the whole job hostage.
-    """
-    try:
-        return future.result(timeout=max(0.0, deadline - time.monotonic()))
-    except FuturesTimeoutError:
-        return None, f"lookup exceeded {LOOKUP_HARD_CAP}s hard cap"
     except Exception as exc:
         return None, sanitize_error(exc)
 
@@ -599,25 +535,17 @@ def check_proxy(proxy_line, exit_ip=None):
 
     # The whoer.to fetch only makes sense when there is a proxy to travel
     # through; a bare IP line has no route, so it is skipped there.
-    # Lookups run in parallel under ONE shared wall-clock deadline (see
-    # LOOKUP_HARD_CAP): a stalled provider may delay the check by at most
-    # that cap, never indefinitely.
-    pool = ThreadPoolExecutor(max_workers=5)
-    try:
+    with ThreadPoolExecutor(max_workers=5) as pool:
         f_ipinfo = pool.submit(_safe, _lookup_ipinfo, exit_ip)
         f_scam = pool.submit(_safe, _lookup_scamalytics, exit_ip)
         f_ip2 = pool.submit(_safe, _lookup_ip2location, exit_ip)
         f_whoer = pool.submit(_safe, _lookup_whoer_ip, exit_ip)
         f_live = pool.submit(_safe, _whoer_live, proxy_url(proxy)) if proxy else None
-        deadline = time.monotonic() + LOOKUP_HARD_CAP
-        ipinfo, ipinfo_err = _await(f_ipinfo, deadline)
-        scam, scam_err = _await(f_scam, deadline)
-        ip2, ip2_err = _await(f_ip2, deadline)
-        whoer, whoer_err = _await(f_whoer, deadline)
-        live, live_err = (_await(f_live, deadline) if f_live else (None, None))
-    finally:
-        # wait=False: never block the job on a lookup stuck in DNS/connect.
-        pool.shutdown(wait=False, cancel_futures=True)
+        ipinfo, ipinfo_err = f_ipinfo.result()
+        scam, scam_err = f_scam.result()
+        ip2, ip2_err = f_ip2.result()
+        whoer, whoer_err = f_whoer.result()
+        live, live_err = f_live.result() if f_live else (None, None)
 
     mtu = live.get("mtu") if live else None
 
@@ -674,12 +602,10 @@ def check_proxy(proxy_line, exit_ip=None):
     summary["usage"] = {"IP2LOCATION": summary["ip_type"]} if summary["ip_type"] else {}
     summary["scamalytics_risk"] = (scam or {}).get("risk")
     summary["lite_mode"] = False
-    summary["sources"] = "Scamalytics + IP2Location + IPinfo + Whoer (direct lookups)"
+    summary["sources"] = "Scamalytics + IP2Location + IPinfo + Whoer (direct lookups, no relay)"
     # whoer.com per-IP verdict and whoer.to MTU (proxy routes only).
     summary["whoer"] = {
         "proxy": (whoer or {}).get("proxy"),
-        "risk_score": (whoer or {}).get("risk_score"),
-        "proxy_brands": (whoer or {}).get("proxy_brands"),
         "anonymous_vpn": (whoer or {}).get("anonymous_vpn"),
         "blacklisted": (whoer or {}).get("blacklisted"),
         "isp_score": (whoer or {}).get("isp_score"),

@@ -18,9 +18,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-# Retained copy of the (patched) IPQuality script. Not invoked at runtime
-# since the direct-lookup engine replaced it; kept in case that engine is
-# ever re-enabled. Stored in the repository rather than downloaded at build.
+# IPQuality is stored in the repository instead of being downloaded
+# during the Docker build.
 RUN mkdir -p /opt/ipquality
 
 COPY ipquality/ip.sh /opt/ipquality/ip.sh
