@@ -1,12 +1,12 @@
-"""Direct provider checker: Scamalytics + IP2Location + IPinfo.
+"""Direct provider checker: Scamalytics + VPNAPI + IPLogs + IPinfo.
 
 Flow per proxy:
   1. Detect the proxy's exit IP by curling through the proxy (curl supports
      http/socks4/socks5 uniformly, which urllib does not).
-  2. Run three direct (non-proxied) HTTPS lookups against the exit IP in
-     parallel: ipinfo.io, scamalytics.com/ip/<ip>, and the IP2Location.io
-     JSON API (keyed when IP2LOCATION_API_KEY is set, keyless otherwise),
-     which supplies is_proxy, ASN and geo data (no PX12 fraud score).
+  2. Run direct (non-proxied) HTTPS lookups against the exit IP in
+     parallel: ipinfo.io, scamalytics.com/ip/<ip>, vpnapi.io's official
+     API (VPNAPI_API_KEY required), iplogs.com's keyless /v1/check probe
+     API, and whoer.com.
 
 This bypasses ipinfo.check.place (the IPQuality relay whose Cloudflare WAF
 caused lite-mode partial results) entirely, and cuts per-proxy wall-clock
@@ -17,6 +17,7 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
@@ -51,24 +52,41 @@ _GATEWAY_HTTP_RE = re.compile(r"Received HTTP code (\d+) from proxy", re.IGNOREC
 _SCAM_SCORE_RE = re.compile(r"Fraud Score:\s*(\d+)")
 _SCAM_RISK_RE = re.compile(r"(Very High|High|Medium|Low)\s+Risk")
 
-IP2LOCATION_API_URL = "https://api.ip2location.io/"
+VPNAPI_API_URL = "https://vpnapi.io/api/"
+IPLOGS_CHECK_URL = "https://iplogs.com/v1/check"
 
-_USAGE_TYPE_LABELS = {
-    "DCH": "Data Center",
-    "ISP": "Residential",
-    "RES": "Residential",
-    "MOB": "Mobile",
-    "EDU": "Education",
-    "GOV": "Government",
-    "ORG": "Business",
-    "LIB": "Library",
-    "CDN": "CDN",
+_VPNAPI_FLAGS = ("vpn", "proxy", "tor", "relay")
+_VPNAPI_FLAG_LABELS = {
+    "vpn": "VPN",
+    "proxy": "Proxy",
+    "tor": "Tor",
+    "relay": "Relay",
+}
+_IPLOGS_FLAGS = ("is_vpn", "is_proxy", "is_tor", "is_relay")
+
+_IPLOGS_TYPE_LABELS = {
+    "datacenter": "Data Center",
+    "hosting": "Data Center",
+    "isp": "Residential",
+    "mobile": "Mobile",
+    "business": "Business",
+    "education": "Education",
+    "government": "Government",
+    "library": "Library",
+}
+_IPLOGS_PROXY_TYPE_LABELS = {
+    "residential": "Residential Proxy",
+    "isp": "ISP Proxy",
+    "public": "Public Proxy",
+    "datacenter": "Data Center Proxy",
+    "business": "Business Proxy",
+    "mobile": "Mobile Proxy",
 }
 
 # Usage-column fallback labels derived only from data other providers return.
 _IPINFO_PRIVACY_USAGE = (
-    ("vpn", "VPN"),
     ("tor", "Tor"),
+    ("vpn", "VPN"),
     ("proxy", "Proxy"),
     ("relay", "Relay"),
     ("hosting", "Data Center"),
@@ -77,6 +95,24 @@ _IPINFO_AS_TYPE_USAGE = {
     "hosting": "Data Center",
     "isp": "ISP",
 }
+
+
+def _bool_or_none(value):
+    if isinstance(value, bool):
+        return value
+    if value in (0, 1):
+        return bool(value)
+    return None
+
+
+def _flags_detected(values, keys):
+    """True if any flag is true, False only when every flag was returned false."""
+    flags = [values.get(key) for key in keys]
+    if any(value is True for value in flags):
+        return True
+    if flags and all(value is False for value in flags):
+        return False
+    return None
 
 
 # --- proxy parsing (moved from app.py so both the Flask app and this engine share it) ---
@@ -285,39 +321,90 @@ def detect_exit_ip(purl):
     return None, describe_detect_error(last_error)
 
 
-def _fetch(url, headers=None, allow_http_error=False):
+def _parse_header_file(text):
+    """Return the last HTTP response's headers as a lowercase dict."""
+    headers = {}
+    for block in re.split(r"\r?\n\r?\n", text or ""):
+        lines = block.splitlines()
+        if not lines or not lines[0].startswith("HTTP/"):
+            continue
+        current = {}
+        for line in lines[1:]:
+            if ":" in line:
+                name, value = line.split(":", 1)
+                current[name.strip().lower()] = value.strip()
+        headers = current
+    return headers
+
+
+def _fetch(url, headers=None, allow_http_error=False, method="GET",
+           data=None, return_headers=False):
     # curl bounds DNS, connection, TLS and the complete response body. urllib's
     # socket timeout does not bound DNS or a server slowly streaming its body.
     command = [
         "curl", "-sS", "--location", "--compressed",
         "--max-time", str(LOOKUP_TIMEOUT), "--user-agent", UA,
     ]
+    if method and method.upper() != "GET":
+        command.extend(["--request", method.upper()])
     if not allow_http_error:
         command.insert(2, "--fail")
     else:
         # Keep 4xx/5xx bodies (JSON APIs explain the failure there) and return
         # the final HTTP status alongside the body.
         command.extend(["--write-out", "\n%{http_code}"])
+    header_path = None
+    if return_headers:
+        fd, header_path = tempfile.mkstemp(prefix="provider-headers-", suffix=".txt")
+        os.close(fd)
+        command.extend(["--dump-header", header_path])
+    if data is not None:
+        command.extend(["--data-binary", data])
     for name, value in (headers or {"Accept": "*/*"}).items():
         command.extend(["--header", f"{name}: {value}"])
-    completed = subprocess.run(
-        command + [url], capture_output=True, timeout=LOOKUP_TIMEOUT + 2,
-        check=False,
-    )
+
+    header_text = ""
+    try:
+        try:
+            completed = subprocess.run(
+                command + [url], capture_output=True, timeout=LOOKUP_TIMEOUT + 2,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            raise ValueError("timed out") from None
+        if header_path:
+            try:
+                with open(header_path, "r", encoding="utf-8", errors="replace") as fh:
+                    header_text = fh.read()
+            except OSError:
+                header_text = ""
+    finally:
+        if header_path:
+            try:
+                os.unlink(header_path)
+            except OSError:
+                pass
+
     if completed.returncode:
         error = completed.stderr.decode("utf-8", errors="replace").strip()
         raise ValueError(sanitize_error(error or f"curl exit {completed.returncode}"))
     text = completed.stdout.decode("utf-8", errors="replace")
-    if not allow_http_error:
-        return text
-    body, marker, status_text = text.rpartition("\n")
-    if not marker:
-        return text, 0
-    try:
-        status = int(status_text.strip())
-    except ValueError:
-        return text, 0
-    return body, status
+    if allow_http_error:
+        body, marker, status_text = text.rpartition("\n")
+        if not marker:
+            body, status = text, 0
+        else:
+            try:
+                status = int(status_text.strip())
+            except ValueError:
+                body, status = text, 0
+    else:
+        body, status = text, 200
+    if return_headers:
+        return body, status, _parse_header_file(header_text)
+    if allow_http_error:
+        return body, status
+    return body
 
 
 def _lookup_ipinfo(ip):
@@ -429,113 +516,312 @@ def _lookup_scamalytics(ip):
     return {"score": score, "risk": risk}
 
 
-def _ip2location_api_key():
-    return os.environ.get("IP2LOCATION_API_KEY", "").strip()
+def _json_or_none(body):
+    try:
+        return json.loads(body)
+    except (TypeError, ValueError):
+        return None
 
 
-def _redact_ip2location(text, key):
-    """Keep the API key and keyed query string out of error messages."""
+def _vpnapi_api_key():
+    return os.environ.get("VPNAPI_API_KEY", "").strip()
+
+
+def _redact_vpnapi(text, secret=""):
+    """Keep API keys and keyed query strings out of errors and UI JSON."""
     value = str(text or "")
-    if key:
-        value = value.replace(key, "***")
-    return re.sub(r"(?i)(key=)[^&\s'\"\\]+", r"\1***", value)
+    if secret:
+        value = value.replace(secret, "***")
+    value = re.sub(r"(?i)(key=)[^&\s'\"\\]+", r"\1***", value)
+    value = re.sub(r"(?i)(api_key=)[^&\s'\"\\]+", r"\1***", value)
+    return value
 
 
-def _lookup_ip2location(ip):
-    """Look up the exit IP through the IP2Location.io JSON API.
+def _api_error_message(payload):
+    if not isinstance(payload, dict):
+        return None
+    message = payload.get("message")
+    if isinstance(message, str) and message.strip():
+        return message.strip()[:300]
+    error = payload.get("error")
+    if isinstance(error, str) and error.strip():
+        return error.strip()[:300]
+    if isinstance(error, dict):
+        for key in ("message", "error_message"):
+            value = error.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()[:300]
+    return None
 
-    Uses IP2LOCATION_API_KEY when configured and falls back to keyless
-    requests otherwise. The free API returns is_proxy/asn/geo but not the
-    demo page's PX12 fields (fraud_score, proxy_type, threat); those stay
-    None instead of being invented.
-    """
-    key = _ip2location_api_key()
-    params = {"ip": ip}
-    if key:
-        params["key"] = key
-    url = IP2LOCATION_API_URL + "?" + urllib.parse.urlencode(params)
+
+def _parse_vpnapi_payload(payload):
+    """Map an official vpnapi.io API response to flat fields."""
+    if not isinstance(payload, dict):
+        raise ValueError("vpnapi.io returned invalid JSON")
+    security = payload.get("security")
+    if not isinstance(security, dict):
+        message = _api_error_message(payload)
+        if message:
+            raise ValueError("vpnapi.io error: " + message)
+        raise ValueError("vpnapi.io response had no security object")
+
+    fields = {}
+    ip = payload.get("ip")
+    if isinstance(ip, str) and ip.strip():
+        fields["ip"] = ip.strip()
+    for name in _VPNAPI_FLAGS:
+        value = _bool_or_none(security.get(name))
+        if value is not None:
+            fields[name] = value
+    fields["detected"] = _flags_detected(fields, _VPNAPI_FLAGS)
+    fields["label"] = _vpnapi_label(fields)
+
+    location = payload.get("location")
+    if not isinstance(location, dict):
+        location = {}
+    for source, target in (
+        ("country", "country"),
+        ("country_code", "country_code"),
+        ("region", "region"),
+        ("city", "city"),
+        ("time_zone", "timezone"),
+        ("postal_code", "postal_code"),
+    ):
+        value = location.get(source)
+        if isinstance(value, str) and value.strip():
+            fields[target] = value.strip()
+
+    network = payload.get("network")
+    if not isinstance(network, dict):
+        network = {}
+    for source, target in (
+        ("network", "network"),
+        ("autonomous_system_number", "asn"),
+        ("autonomous_system_organization", "as_org"),
+    ):
+        value = network.get(source)
+        if isinstance(value, str) and value.strip():
+            fields[target] = value.strip()
+    return fields
+
+
+def _vpnapi_label(data):
+    if not data:
+        return None
+    active = [_VPNAPI_FLAG_LABELS[name] for name in _VPNAPI_FLAGS if data.get(name) is True]
+    if active:
+        return "Yes (" + " / ".join(active) + ")"
+    if all(data.get(name) is False for name in _VPNAPI_FLAGS):
+        return "No"
+    return None
+
+
+def _lookup_vpnapi_api(ip, key):
+    """Official vpnapi.io JSON API (used when VPNAPI_API_KEY is configured)."""
+    url = (
+        VPNAPI_API_URL
+        + urllib.parse.quote(ip, safe="")
+        + "?"
+        + urllib.parse.urlencode({"key": key})
+    )
     try:
         body, status = _fetch(
             url, headers={"Accept": "application/json"}, allow_http_error=True
         )
     except Exception as exc:
         raise ValueError(
-            "IP2Location API request failed: "
-            + _redact_ip2location(exc, key)
+            "vpnapi.io API request failed: " + _redact_vpnapi(exc, key)
         ) from None
 
-    payload = None
-    if body:
-        try:
-            payload = json.loads(body)
-        except (TypeError, ValueError):
-            payload = None
-
-    api_error = None
-    if isinstance(payload, dict) and isinstance(payload.get("error"), dict):
-        err = payload["error"]
-        code = err.get("error_code")
-        message = err.get("error_message") or err.get("message")
-        parts = [p for p in (f"[{code}]" if code is not None else None, message) if p]
-        api_error = _redact_ip2location(" ".join(str(p) for p in parts), key) or None
-
+    payload = _json_or_none(body)
+    message = _redact_vpnapi(_api_error_message(payload), key) or None
     if status != 200:
-        detail = api_error or "no error detail returned"
+        detail = message or "no error detail returned"
         if status == 401:
-            hint = "unauthorized - check IP2LOCATION_API_KEY"
+            hint = "unauthorized - check VPNAPI_API_KEY"
         elif status == 403:
             hint = "forbidden - key/plan does not allow this request"
         elif status == 429:
-            hint = "rate limit exceeded - try again later or configure IP2LOCATION_API_KEY"
+            hint = "rate limit exceeded - try again after 00:00 UTC"
         else:
             hint = "unexpected response"
-        raise ValueError(f"IP2Location API HTTP {status}: {hint} ({detail})")
+        raise ValueError(f"vpnapi.io API HTTP {status}: {hint} ({detail})")
+    if message and not isinstance(payload.get("security"), dict):
+        raise ValueError(f"vpnapi.io API error: {message}")
+    fields = _parse_vpnapi_payload(payload)
+    fields["mode"] = "official-api"
+    return fields
 
-    if api_error:
-        raise ValueError(f"IP2Location API error: {api_error}")
+
+def _lookup_vpnapi(ip):
+    """Look up VPN/proxy/Tor/relay flags through vpnapi.io's official API.
+
+    VPNAPI_API_KEY is required. Without it the provider is reported as
+    unavailable; there is no demo-widget scraping fallback.
+    """
+    key = _vpnapi_api_key()
+    if not key:
+        raise ValueError("VPNAPI_API_KEY is not set")
+    return _lookup_vpnapi_api(ip, key)
+
+
+def _iplogs_label(data):
+    if not data:
+        return None
+    if data.get("is_tor") is True:
+        base = "Tor"
+    elif data.get("is_vpn") is True:
+        base = "VPN"
+    elif data.get("is_proxy") is True:
+        base = "Proxy"
+    elif data.get("is_relay") is True:
+        base = "Relay"
+    else:
+        verdict = data.get("verdict")
+        if verdict == "suspicious":
+            base = "Suspicious"
+        elif verdict == "clean":
+            base = "Clean"
+        elif isinstance(verdict, str) and verdict.strip():
+            base = verdict.strip().replace("_", " ").title()
+        elif data.get("is_hosting") is True:
+            base = "Hosting"
+        else:
+            return None
+
+    details = []
+    proxy_type = data.get("proxy_type")
+    if isinstance(proxy_type, str) and proxy_type.strip():
+        details.append(proxy_type.strip().lower())
+    if data.get("score_100") is not None:
+        details.append(str(data["score_100"]))
+    label = f"{base} ({', '.join(details)})" if details else base
+    if data.get("fast"):
+        label += " · fast"
+    return label
+
+
+def _parse_iplogs_payload(payload, headers=None):
     if not isinstance(payload, dict):
-        raise ValueError("IP2Location API returned invalid JSON")
-
+        raise ValueError("iplogs.com API returned invalid JSON")
     fields = {}
 
-    is_proxy = payload.get("is_proxy")
-    if isinstance(is_proxy, bool):
-        fields["is_proxy"] = is_proxy
-    elif isinstance(is_proxy, (int, float)) and is_proxy in (0, 1):
-        fields["is_proxy"] = bool(is_proxy)
+    score = payload.get("score")
+    if isinstance(score, (int, float)) and not isinstance(score, bool):
+        fields["score"] = float(score)
+        fields["score_100"] = round(float(score) * 100)
 
-    asn = payload.get("asn")
-    if asn not in (None, ""):
-        asn_text = str(asn).strip()
-        fields["asn"] = int(asn_text) if asn_text.isdigit() else asn_text
+    verdict = payload.get("verdict")
+    if isinstance(verdict, str) and verdict.strip():
+        fields["verdict"] = verdict.strip()
 
-    as_name = payload.get("as")
-    if isinstance(as_name, str) and as_name.strip():
-        fields["isp"] = as_name.strip()
-        fields["as_name"] = as_name.strip()
-
-    for source, target in (
-        ("country_code", "country_code"),
-        ("country_name", "country"),
-        ("region_name", "region"),
-        ("city_name", "city"),
-        ("zip_code", "postal_code"),
-        ("time_zone", "timezone"),
+    for name in (
+        "is_vpn", "is_proxy", "is_tor", "is_relay",
+        "is_hosting", "is_crawler", "is_satellite",
     ):
-        value = payload.get(source)
+        value = _bool_or_none(payload.get(name))
+        if value is not None:
+            fields[name] = value
+    fields["detected"] = _flags_detected(fields, _IPLOGS_FLAGS)
+
+    for name in ("proxy_type", "mode", "reputation"):
+        value = payload.get(name)
         if isinstance(value, str) and value.strip():
-            fields[target] = value.strip()
+            fields[name] = value.strip()
+    fields["fast"] = (fields.get("mode") or "").lower() == "fast"
 
-    # PX12 fields are not part of this API response on the free plan. Keep
-    # them explicitly None so callers only display what was actually returned.
-    fields["fraud_score"] = None
-    fields["proxy_type"] = None
-    fields["usage_type"] = None
-    fields["threat"] = None
+    probed = _bool_or_none(payload.get("probed"))
+    if probed is not None:
+        fields["probed"] = probed
+    confidence = payload.get("confidence")
+    if isinstance(confidence, (int, float)) and not isinstance(confidence, bool):
+        fields["confidence"] = confidence
 
-    if not fields.get("is_proxy") and fields.get("asn") is None and not fields.get("isp"):
-        raise ValueError("IP2Location API returned no usable IP data")
+    info = payload.get("ip_info")
+    if isinstance(info, dict):
+        fields["ip_info"] = info
+    signals = payload.get("signals")
+    if isinstance(signals, list):
+        fields["signals"] = signals
+        fields["signal_count"] = len(signals)
+        if signals:
+            top = max(
+                (s for s in signals if isinstance(s, dict)),
+                key=lambda s: s.get("weight") if isinstance(s.get("weight"), (int, float)) else 0,
+                default=None,
+            )
+            if top:
+                parts = [top.get("type"), top.get("detail")]
+                summary = ": ".join(str(p) for p in parts if p)
+                if summary:
+                    fields["top_signal"] = summary[:300]
+
+    request_id = payload.get("request_id")
+    if isinstance(request_id, str) and request_id.strip():
+        fields["request_id"] = request_id.strip()
+    if headers:
+        raw = headers.get("x-ratelimit-remaining")
+        if raw is not None:
+            try:
+                fields["rate_limit_remaining"] = int(raw)
+            except (TypeError, ValueError):
+                pass
+
+    if (
+        "verdict" not in fields
+        and "score" not in fields
+        and fields.get("detected") is None
+        and "is_hosting" not in fields
+    ):
+        raise ValueError("iplogs.com API returned no usable IP data")
+    fields["label"] = _iplogs_label(fields)
     return fields
+
+
+def _lookup_iplogs(ip):
+    """Keyless iplogs.com check (POST /v1/check; full checks include probing).
+
+    Free tier: 2,000 full checks/day per calling IP and 60 requests/minute.
+    Once the daily cap is reached the service may still answer HTTP 200 with
+    mode="fast" / probed=false; that state is reported explicitly so the UI
+    never presents it as a live-probed result.
+    """
+    body = json.dumps({"ip": ip})
+    try:
+        response, status, headers = _fetch(
+            IPLOGS_CHECK_URL,
+            method="POST",
+            data=body,
+            headers={
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+                "Origin": "https://iplogs.com",
+                "Referer": "https://iplogs.com/",
+            },
+            allow_http_error=True,
+            return_headers=True,
+        )
+    except Exception as exc:
+        raise ValueError("iplogs.com request failed: " + sanitize_error(exc)) from None
+
+    payload = _json_or_none(response)
+    message = _api_error_message(payload)
+    if status != 200:
+        detail = message or "no error detail returned"
+        if status == 429:
+            hint = "rate limit exceeded - try again later"
+        elif status == 400:
+            hint = "bad request"
+        elif status == 403:
+            hint = "forbidden - request rejected"
+        else:
+            hint = "unexpected response"
+        raise ValueError(f"iplogs.com API HTTP {status}: {hint} ({detail})")
+    if not isinstance(payload, dict):
+        raise ValueError("iplogs.com API returned invalid JSON")
+    if message and "verdict" not in payload and "score" not in payload:
+        raise ValueError("iplogs.com API error: " + message)
+    return _parse_iplogs_payload(payload, headers)
 
 
 # --- whoer ---
@@ -544,14 +830,6 @@ _WHOER_VPN_CELL_RE = re.compile(
     r"<strong>VPN</strong></td>\s*<td[^>]*>(.*?)</td>", re.IGNORECASE | re.DOTALL
 )
 _WHOER_MTU_RE = re.compile(r"\bMTU\s+(\d{2,5})\b", re.IGNORECASE)
-
-
-def _bool_or_none(value):
-    if isinstance(value, bool):
-        return value
-    if value in (0, 1):
-        return bool(value)
-    return None
 
 
 def _whoer_api(path, ip):
@@ -646,23 +924,51 @@ def _await_lookup(future, deadline):
         return None, sanitize_error(exc)
 
 
-def _ip_type(ip2):
-    if not ip2:
-        return None
-    if ip2.get("is_proxy"):
-        proxy_type = ip2.get("proxy_type")
-        if proxy_type not in (None, "-", ""):
-            return f"Proxy ({proxy_type})"
-        return "Proxy"
-    label = _USAGE_TYPE_LABELS.get((ip2.get("usage_type") or "").upper())
-    return label or ip2.get("usage_type") or None
+def _usage_fallback(vpnapi, iplogs, ipinfo, whoer):
+    """Return (source, label) for the Usage column from returned provider data.
 
+    Priority: IPLogs (proxy_type / flags / ip_info.type / org), VPNAPI flags /
+    network org, IPinfo privacy+anonymization+as_type, then Whoer VPN/ISP.
+    """
+    if iplogs:
+        proxy_type = iplogs.get("proxy_type")
+        if isinstance(proxy_type, str) and proxy_type.strip():
+            key = proxy_type.strip().lower()
+            return "IPLOGS", _IPLOGS_PROXY_TYPE_LABELS.get(
+                key, proxy_type.strip().title()
+            )
+        for key, label in (
+            ("is_tor", "Tor"),
+            ("is_vpn", "VPN"),
+            ("is_proxy", "Proxy"),
+            ("is_relay", "Relay"),
+        ):
+            if iplogs.get(key) is True:
+                return "IPLOGS", label
+        if iplogs.get("is_hosting") is True:
+            return "IPLOGS", "Data Center"
+        info = iplogs.get("ip_info") or {}
+        info_type = info.get("type")
+        if isinstance(info_type, str) and info_type.strip():
+            key = info_type.strip().lower()
+            return "IPLOGS", _IPLOGS_TYPE_LABELS.get(key, info_type.strip())
+        org = info.get("org") or info.get("isp")
+        if isinstance(org, str) and org.strip():
+            return "IPLOGS", f"ISP: {org.strip()}"
 
-def _usage_fallback(ip2, ipinfo, whoer):
-    """Return (source, label) for the Usage column from returned provider data."""
-    label = _ip_type(ip2)
-    if label:
-        return "IP2LOCATION", label
+    if vpnapi:
+        for key, label in (
+            ("tor", "Tor"),
+            ("vpn", "VPN"),
+            ("proxy", "Proxy"),
+            ("relay", "Relay"),
+        ):
+            if vpnapi.get(key) is True:
+                return "VPNAPI", label
+        as_org = vpnapi.get("as_org")
+        if isinstance(as_org, str) and as_org.strip():
+            return "VPNAPI", f"ISP: {as_org.strip()}"
+
     privacy = (ipinfo or {}).get("privacy") or {}
     labels = [label for key, label in _IPINFO_PRIVACY_USAGE if privacy.get(key) is True]
     anonymization = (ipinfo or {}).get("anonymization") or {}
@@ -716,17 +1022,19 @@ def check_proxy(proxy_line, exit_ip=None):
 
     # The whoer.to fetch only makes sense when there is a proxy to travel
     # through; a bare IP line has no route, so it is skipped there.
-    pool = ThreadPoolExecutor(max_workers=5)
+    pool = ThreadPoolExecutor(max_workers=6)
     deadline = time.monotonic() + LOOKUP_HARD_CAP
     try:
         f_ipinfo = pool.submit(_safe, _lookup_ipinfo, exit_ip)
         f_scam = pool.submit(_safe, _lookup_scamalytics, exit_ip)
-        f_ip2 = pool.submit(_safe, _lookup_ip2location, exit_ip)
+        f_vpnapi = pool.submit(_safe, _lookup_vpnapi, exit_ip)
+        f_iplogs = pool.submit(_safe, _lookup_iplogs, exit_ip)
         f_whoer = pool.submit(_safe, _lookup_whoer_ip, exit_ip)
         f_live = pool.submit(_safe, _whoer_live, proxy_url(proxy)) if proxy else None
         ipinfo, ipinfo_err = _await_lookup(f_ipinfo, deadline)
         scam, scam_err = _await_lookup(f_scam, deadline)
-        ip2, ip2_err = _await_lookup(f_ip2, deadline)
+        vpnapi, vpnapi_err = _await_lookup(f_vpnapi, deadline)
+        iplogs, iplogs_err = _await_lookup(f_iplogs, deadline)
         whoer, whoer_err = _await_lookup(f_whoer, deadline)
         live, live_err = _await_lookup(f_live, deadline) if f_live else (None, None)
     finally:
@@ -736,36 +1044,49 @@ def check_proxy(proxy_line, exit_ip=None):
 
     mtu = live.get("mtu") if live else None
 
-    ip2_score = ip2.get("fraud_score") if ip2 else None
-    ip2_proxy = ip2.get("is_proxy") if ip2 else None
+    vpnapi_detected = vpnapi.get("detected") if vpnapi else None
+    vpnapi_label = vpnapi.get("label") if vpnapi else None
+    iplogs_detected = iplogs.get("detected") if iplogs else None
+    iplogs_score = iplogs.get("score_100") if iplogs else None
+    iplogs_label = iplogs.get("label") if iplogs else None
+    iplogs_info = (iplogs or {}).get("ip_info")
+    if not isinstance(iplogs_info, dict):
+        iplogs_info = {}
 
     summary = {
         "ip": exit_ip,
         "asn": (ipinfo.get("asn") if ipinfo else None)
-        or (f"AS{ip2['asn']}" if ip2 and ip2.get("asn") else None),
+        or iplogs_info.get("asn")
+        or (vpnapi.get("asn") if vpnapi else None),
         "organization": (ipinfo.get("organization") if ipinfo else None)
-        or (ip2.get("isp") if ip2 else None)
-        or (ip2.get("as_name") if ip2 else None),
+        or iplogs_info.get("org")
+        or (vpnapi.get("as_org") if vpnapi else None)
+        or ((whoer or {}).get("isp")),
         "company": (ipinfo.get("company") if ipinfo else None)
-        or (ip2.get("isp") if ip2 else None),
+        or iplogs_info.get("org")
+        or (vpnapi.get("as_org") if vpnapi else None),
         "country": (ipinfo.get("country") if ipinfo else None)
-        or (ip2.get("country") if ip2 else None),
+        or (vpnapi.get("country") if vpnapi else None)
+        or iplogs_info.get("country"),
         "country_code": (ipinfo.get("country_code") if ipinfo else None)
-        or (ip2.get("country_code") if ip2 else None),
+        or (vpnapi.get("country_code") if vpnapi else None)
+        or iplogs_info.get("country_code"),
         "region": (ipinfo.get("region") if ipinfo else None)
-        or (ip2.get("region") if ip2 else None),
+        or (vpnapi.get("region") if vpnapi else None),
         "city": (ipinfo.get("city") if ipinfo else None)
-        or (ip2.get("city") if ip2 else None),
+        or (vpnapi.get("city") if vpnapi else None)
+        or iplogs_info.get("city"),
         "postal_code": (ipinfo.get("postal_code") if ipinfo else None)
-        or (ip2.get("postal_code") if ip2 else None),
+        or (vpnapi.get("postal_code") if vpnapi else None),
         "timezone": (ipinfo.get("timezone") if ipinfo else None)
-        or (ip2.get("timezone") if ip2 else None),
+        or (vpnapi.get("timezone") if vpnapi else None),
         "hostname": ipinfo.get("hostname") if ipinfo else None,
         "as_type": ipinfo.get("as_type") if ipinfo else None,
         "as_domain": ipinfo.get("as_domain") if ipinfo else None,
         "as_route": ipinfo.get("as_route") if ipinfo else None,
-        "abuse_email": ipinfo.get("abuse_email") if ipinfo else None,
-        "ip_type": _ip_type(ip2),
+        "abuse_email": (ipinfo.get("abuse_email") if ipinfo else None)
+        or iplogs_info.get("abuse_contact"),
+        "ip_type": None,
     }
 
     if ipinfo:
@@ -776,30 +1097,46 @@ def check_proxy(proxy_line, exit_ip=None):
 
     summary["scores"] = {
         "SCAMALYTICS": scam.get("score") if scam else None,
-        "IP2LOCATION": ip2_score,
+        "IPLOGS": iplogs_score,
     }
     summary["factors"] = {
         "proxy": {
             "SCAMALYTICS": (scam or {}).get("risk"),
-            "IP2LOCATION": ip2_proxy,
+            "VPNAPI": vpnapi_detected,
+            "IPLOGS": iplogs_detected,
         },
     }
-    summary["ip2location"] = {
-        "proxy_type": ip2.get("proxy_type") if ip2 else None,
-        "usage_type": ip2.get("usage_type") if ip2 else None,
-        "threat": ip2.get("threat") if ip2 else None,
-        "domain": ip2.get("domain") if ip2 else None,
+    summary["vpnapi"] = {
+        "vpn": vpnapi.get("vpn") if vpnapi else None,
+        "proxy": vpnapi.get("proxy") if vpnapi else None,
+        "tor": vpnapi.get("tor") if vpnapi else None,
+        "relay": vpnapi.get("relay") if vpnapi else None,
+        "detected": vpnapi_detected,
+        "label": vpnapi_label,
+        "mode": vpnapi.get("mode") if vpnapi else None,
+    }
+    summary["iplogs"] = {
+        "verdict": iplogs.get("verdict") if iplogs else None,
+        "score": iplogs.get("score") if iplogs else None,
+        "score_100": iplogs_score,
+        "label": iplogs_label,
+        "detected": iplogs_detected,
+        "proxy_type": iplogs.get("proxy_type") if iplogs else None,
+        "mode": iplogs.get("mode") if iplogs else None,
+        "probed": iplogs.get("probed") if iplogs else None,
+        "fast": iplogs.get("fast") if iplogs else None,
+        "error": iplogs_err,
     }
     # The UI's usage column reads summary["usage"][<provider>] by priority.
-    # IP2Location's API has no usage_type, so fall back to privacy/ASN/ISP
-    # data that the other providers actually returned.
-    usage_source, usage_label = _usage_fallback(ip2, ipinfo, whoer)
-    if not summary["ip_type"] and usage_label:
+    # IPLogs' proxy_type/flags/hosting/org and VPNAPI's flags/org are the
+    # primary sources now that IP2Location has been removed.
+    usage_source, usage_label = _usage_fallback(vpnapi, iplogs, ipinfo, whoer)
+    if usage_label:
         summary["ip_type"] = usage_label
     summary["usage"] = {usage_source: usage_label} if usage_source else {}
     summary["scamalytics_risk"] = (scam or {}).get("risk")
     summary["lite_mode"] = False
-    summary["sources"] = "Scamalytics + IP2Location + IPinfo + Whoer (direct lookups, no relay)"
+    summary["sources"] = "Scamalytics + VPNAPI + IPLogs + IPinfo + Whoer (direct lookups, no relay)"
     # whoer.com per-IP verdict and whoer.to MTU (proxy routes only).
     summary["whoer"] = {
         "proxy": (whoer or {}).get("proxy"),
@@ -831,13 +1168,51 @@ def check_proxy(proxy_line, exit_ip=None):
             risk=(scam or {}).get("risk"),
             error=scam_err,
         ),
-        "IP2LOCATION": _provider_entry(
-            "ok" if ip2 else "unavailable",
-            score=ip2_score,
-            proxy=ip2_proxy,
-            proxy_type=ip2.get("proxy_type") if ip2 else None,
-            usage_type=ip2.get("usage_type") if ip2 else None,
-            error=ip2_err,
+        "VPNAPI": _provider_entry(
+            "ok" if vpnapi else "unavailable",
+            error=vpnapi_err,
+            detected=vpnapi_detected,
+            label=vpnapi_label,
+            vpn=(vpnapi or {}).get("vpn"),
+            proxy=(vpnapi or {}).get("proxy"),
+            tor=(vpnapi or {}).get("tor"),
+            relay=(vpnapi or {}).get("relay"),
+            country=(vpnapi or {}).get("country"),
+            country_code=(vpnapi or {}).get("country_code"),
+            region=(vpnapi or {}).get("region"),
+            city=(vpnapi or {}).get("city"),
+            network=(vpnapi or {}).get("network"),
+            asn=(vpnapi or {}).get("asn"),
+            as_org=(vpnapi or {}).get("as_org"),
+            mode=(vpnapi or {}).get("mode"),
+        ),
+        "IPLOGS": _provider_entry(
+            "ok" if iplogs else "unavailable",
+            error=iplogs_err,
+            detected=iplogs_detected,
+            label=iplogs_label,
+            verdict=(iplogs or {}).get("verdict"),
+            score=(iplogs or {}).get("score"),
+            score_100=iplogs_score,
+            is_vpn=(iplogs or {}).get("is_vpn"),
+            is_proxy=(iplogs or {}).get("is_proxy"),
+            is_tor=(iplogs or {}).get("is_tor"),
+            is_relay=(iplogs or {}).get("is_relay"),
+            is_hosting=(iplogs or {}).get("is_hosting"),
+            is_crawler=(iplogs or {}).get("is_crawler"),
+            is_satellite=(iplogs or {}).get("is_satellite"),
+            proxy_type=(iplogs or {}).get("proxy_type"),
+            mode=(iplogs or {}).get("mode"),
+            probed=(iplogs or {}).get("probed"),
+            fast=(iplogs or {}).get("fast") if iplogs else None,
+            confidence=(iplogs or {}).get("confidence"),
+            reputation=(iplogs or {}).get("reputation"),
+            ip_info=iplogs_info or None,
+            signals=(iplogs or {}).get("signals"),
+            signal_count=(iplogs or {}).get("signal_count"),
+            top_signal=(iplogs or {}).get("top_signal"),
+            request_id=(iplogs or {}).get("request_id"),
+            rate_limit_remaining=(iplogs or {}).get("rate_limit_remaining"),
         ),
         "WHOER": _provider_entry(
             "ok" if whoer or live else "unavailable",
@@ -854,7 +1229,7 @@ def check_proxy(proxy_line, exit_ip=None):
 
     # Every provider down while the proxy itself works -> still online,
     # but flagged so the UI can explain the empty score columns.
-    if not ipinfo and not scam and not ip2 and not whoer:
+    if not ipinfo and not scam and not vpnapi and not iplogs and not whoer:
         summary["providers_error"] = "All provider lookups failed for this exit IP."
 
     return {
