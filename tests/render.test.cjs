@@ -58,6 +58,7 @@ test('table and details show VPNAPI and IPLogs alongside existing providers',()=
   const {rows,details}=render(torResult);
   assert.equal((rows.match(/<td/g)||[]).length,17);
   assert.match(rows,/Yes \(VPN \/ Tor \/ Proxy\)/);
+  assert.match(rows,/<td class="copy" onclick='cp\("171\.25\.193\.25"\)' title="Click to copy full proxy">Yes \(VPN \/ Tor \/ Proxy\)/);
   assert.match(rows,/vpnapi\.io/);
   assert.match(rows,/Tor \(95\)/);
   assert.match(rows,/iplogs\.com/);
@@ -98,6 +99,7 @@ test('unavailable VPNAPI and fast IPLogs are marked and errors are escaped',()=>
   assert.match(rows,/Quota fallback: fast mode/);
   assert.match(rows,/iplogs\.com/);
   assert.match(rows,/title="&lt;img src=x onerror=alert\(1\)&gt;"/);
+  assert.doesNotMatch(rows,/Click to copy full proxy">—/);
   assert.doesNotMatch(rows,/<img/);
   assert.doesNotMatch(details,/<img/);
   assert.match(details,/&lt;img src=x onerror=alert\(1\)&gt;/);
