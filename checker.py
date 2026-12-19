@@ -4,9 +4,9 @@ Flow per proxy:
   1. Detect the proxy's exit IP by curling through the proxy (curl supports
      http/socks4/socks5 uniformly, which urllib does not).
   2. Run three direct (non-proxied) HTTPS lookups against the exit IP in
-     parallel: ipinfo.io JSON, scamalytics.com/ip/<ip>, and the IP2Location
-     free demo page, whose HTML embeds a JSON blob with the PX12 proxy data
-     (fraud_score, proxy_type, is_proxy, usage_type, asn, isp).
+     parallel: ipinfo.io, scamalytics.com/ip/<ip>, and the IP2Location.io
+     JSON API (keyed when IP2LOCATION_API_KEY is set, keyless otherwise),
+     which supplies is_proxy, ASN and geo data (no PX12 fraud score).
 
 This bypasses ipinfo.check.place (the IPQuality relay whose Cloudflare WAF
 caused lite-mode partial results) entirely, and cuts per-proxy wall-clock
@@ -14,6 +14,7 @@ time from ~55-120s to a few seconds.
 """
 
 import json
+import os
 import re
 import subprocess
 import time
@@ -49,17 +50,8 @@ _GATEWAY_HTTP_RE = re.compile(r"Received HTTP code (\d+) from proxy", re.IGNOREC
 
 _SCAM_SCORE_RE = re.compile(r"Fraud Score:\s*(\d+)")
 _SCAM_RISK_RE = re.compile(r"(Very High|High|Medium|Low)\s+Risk")
-_IP2_KV_PATTERNS = {
-    "asn": re.compile(r'"asn"\s*:\s*"(\d+)"'),
-    "as_name": re.compile(r'"as_name"\s*:\s*"([^"]*)"'),
-    "isp": re.compile(r'"isp"\s*:\s*"([^"]*)"'),
-    "domain": re.compile(r'"domain"\s*:\s*"([^"]*)"'),
-    "usage_type": re.compile(r'"usage_type"\s*:\s*"([^"]*)"'),
-    "is_proxy": re.compile(r'"is_proxy"\s*:\s*(true|false)'),
-    "fraud_score": re.compile(r'"fraud_score"\s*:\s*(\d+)'),
-    "proxy_type": re.compile(r'"proxy_type"\s*:\s*"([^"]*)"'),
-    "threat": re.compile(r'"threat"\s*:\s*"([^"]*)"'),
-}
+
+IP2LOCATION_API_URL = "https://api.ip2location.io/"
 
 _USAGE_TYPE_LABELS = {
     "DCH": "Data Center",
@@ -71,6 +63,19 @@ _USAGE_TYPE_LABELS = {
     "ORG": "Business",
     "LIB": "Library",
     "CDN": "CDN",
+}
+
+# Usage-column fallback labels derived only from data other providers return.
+_IPINFO_PRIVACY_USAGE = (
+    ("vpn", "VPN"),
+    ("tor", "Tor"),
+    ("proxy", "Proxy"),
+    ("relay", "Relay"),
+    ("hosting", "Data Center"),
+)
+_IPINFO_AS_TYPE_USAGE = {
+    "hosting": "Data Center",
+    "isp": "ISP",
 }
 
 
@@ -280,13 +285,19 @@ def detect_exit_ip(purl):
     return None, describe_detect_error(last_error)
 
 
-def _fetch(url, headers=None):
+def _fetch(url, headers=None, allow_http_error=False):
     # curl bounds DNS, connection, TLS and the complete response body. urllib's
     # socket timeout does not bound DNS or a server slowly streaming its body.
     command = [
-        "curl", "-sS", "--fail", "--location", "--compressed",
+        "curl", "-sS", "--location", "--compressed",
         "--max-time", str(LOOKUP_TIMEOUT), "--user-agent", UA,
     ]
+    if not allow_http_error:
+        command.insert(2, "--fail")
+    else:
+        # Keep 4xx/5xx bodies (JSON APIs explain the failure there) and return
+        # the final HTTP status alongside the body.
+        command.extend(["--write-out", "\n%{http_code}"])
     for name, value in (headers or {"Accept": "*/*"}).items():
         command.extend(["--header", f"{name}: {value}"])
     completed = subprocess.run(
@@ -296,7 +307,17 @@ def _fetch(url, headers=None):
     if completed.returncode:
         error = completed.stderr.decode("utf-8", errors="replace").strip()
         raise ValueError(sanitize_error(error or f"curl exit {completed.returncode}"))
-    return completed.stdout.decode("utf-8", errors="replace")
+    text = completed.stdout.decode("utf-8", errors="replace")
+    if not allow_http_error:
+        return text
+    body, marker, status_text = text.rpartition("\n")
+    if not marker:
+        return text, 0
+    try:
+        status = int(status_text.strip())
+    except ValueError:
+        return text, 0
+    return body, status
 
 
 def _lookup_ipinfo(ip):
@@ -408,21 +429,112 @@ def _lookup_scamalytics(ip):
     return {"score": score, "risk": risk}
 
 
+def _ip2location_api_key():
+    return os.environ.get("IP2LOCATION_API_KEY", "").strip()
+
+
+def _redact_ip2location(text, key):
+    """Keep the API key and keyed query string out of error messages."""
+    value = str(text or "")
+    if key:
+        value = value.replace(key, "***")
+    return re.sub(r"(?i)(key=)[^&\s'\"\\]+", r"\1***", value)
+
+
 def _lookup_ip2location(ip):
-    html = _fetch(f"https://www.ip2location.com/demo/{ip}")
+    """Look up the exit IP through the IP2Location.io JSON API.
+
+    Uses IP2LOCATION_API_KEY when configured and falls back to keyless
+    requests otherwise. The free API returns is_proxy/asn/geo but not the
+    demo page's PX12 fields (fraud_score, proxy_type, threat); those stay
+    None instead of being invented.
+    """
+    key = _ip2location_api_key()
+    params = {"ip": ip}
+    if key:
+        params["key"] = key
+    url = IP2LOCATION_API_URL + "?" + urllib.parse.urlencode(params)
+    try:
+        body, status = _fetch(
+            url, headers={"Accept": "application/json"}, allow_http_error=True
+        )
+    except Exception as exc:
+        raise ValueError(
+            "IP2Location API request failed: "
+            + _redact_ip2location(exc, key)
+        ) from None
+
+    payload = None
+    if body:
+        try:
+            payload = json.loads(body)
+        except (TypeError, ValueError):
+            payload = None
+
+    api_error = None
+    if isinstance(payload, dict) and isinstance(payload.get("error"), dict):
+        err = payload["error"]
+        code = err.get("error_code")
+        message = err.get("error_message") or err.get("message")
+        parts = [p for p in (f"[{code}]" if code is not None else None, message) if p]
+        api_error = _redact_ip2location(" ".join(str(p) for p in parts), key) or None
+
+    if status != 200:
+        detail = api_error or "no error detail returned"
+        if status == 401:
+            hint = "unauthorized - check IP2LOCATION_API_KEY"
+        elif status == 403:
+            hint = "forbidden - key/plan does not allow this request"
+        elif status == 429:
+            hint = "rate limit exceeded - try again later or configure IP2LOCATION_API_KEY"
+        else:
+            hint = "unexpected response"
+        raise ValueError(f"IP2Location API HTTP {status}: {hint} ({detail})")
+
+    if api_error:
+        raise ValueError(f"IP2Location API error: {api_error}")
+    if not isinstance(payload, dict):
+        raise ValueError("IP2Location API returned invalid JSON")
+
     fields = {}
-    for key, pattern in _IP2_KV_PATTERNS.items():
-        m = pattern.search(html)
-        if not m:
-            continue
-        value = m.group(1)
-        if key == "is_proxy":
-            value = value == "true"
-        elif key in ("asn", "fraud_score"):
-            value = int(value)
-        fields[key] = value
-    if "fraud_score" not in fields:
-        raise ValueError("no fraud score found on IP2Location demo page")
+
+    is_proxy = payload.get("is_proxy")
+    if isinstance(is_proxy, bool):
+        fields["is_proxy"] = is_proxy
+    elif isinstance(is_proxy, (int, float)) and is_proxy in (0, 1):
+        fields["is_proxy"] = bool(is_proxy)
+
+    asn = payload.get("asn")
+    if asn not in (None, ""):
+        asn_text = str(asn).strip()
+        fields["asn"] = int(asn_text) if asn_text.isdigit() else asn_text
+
+    as_name = payload.get("as")
+    if isinstance(as_name, str) and as_name.strip():
+        fields["isp"] = as_name.strip()
+        fields["as_name"] = as_name.strip()
+
+    for source, target in (
+        ("country_code", "country_code"),
+        ("country_name", "country"),
+        ("region_name", "region"),
+        ("city_name", "city"),
+        ("zip_code", "postal_code"),
+        ("time_zone", "timezone"),
+    ):
+        value = payload.get(source)
+        if isinstance(value, str) and value.strip():
+            fields[target] = value.strip()
+
+    # PX12 fields are not part of this API response on the free plan. Keep
+    # them explicitly None so callers only display what was actually returned.
+    fields["fraud_score"] = None
+    fields["proxy_type"] = None
+    fields["usage_type"] = None
+    fields["threat"] = None
+
+    if not fields.get("is_proxy") and fields.get("asn") is None and not fields.get("isp"):
+        raise ValueError("IP2Location API returned no usable IP data")
     return fields
 
 
@@ -537,10 +649,37 @@ def _await_lookup(future, deadline):
 def _ip_type(ip2):
     if not ip2:
         return None
-    if ip2.get("is_proxy") and ip2.get("proxy_type") not in (None, "-", ""):
-        return f"Proxy ({ip2.get('proxy_type')})"
+    if ip2.get("is_proxy"):
+        proxy_type = ip2.get("proxy_type")
+        if proxy_type not in (None, "-", ""):
+            return f"Proxy ({proxy_type})"
+        return "Proxy"
     label = _USAGE_TYPE_LABELS.get((ip2.get("usage_type") or "").upper())
     return label or ip2.get("usage_type") or None
+
+
+def _usage_fallback(ip2, ipinfo, whoer):
+    """Return (source, label) for the Usage column from returned provider data."""
+    label = _ip_type(ip2)
+    if label:
+        return "IP2LOCATION", label
+    privacy = (ipinfo or {}).get("privacy") or {}
+    labels = [label for key, label in _IPINFO_PRIVACY_USAGE if privacy.get(key) is True]
+    anonymization = (ipinfo or {}).get("anonymization") or {}
+    if anonymization.get("residential_proxy") is True:
+        labels.append("Residential Proxy")
+    if labels:
+        return "IPinfo", " / ".join(labels)
+    as_type = (ipinfo or {}).get("as_type")
+    if isinstance(as_type, str) and as_type.strip():
+        key = as_type.strip().lower()
+        return "IPinfo", _IPINFO_AS_TYPE_USAGE.get(key, as_type.strip())
+    if (whoer or {}).get("anonymous_vpn") is True:
+        return "WHOER", "VPN"
+    isp = (whoer or {}).get("isp")
+    if isinstance(isp, str) and isp.strip():
+        return "WHOER", f"ISP: {isp.strip()}"
+    return None, None
 
 
 def _provider_entry(status, **fields):
@@ -609,12 +748,18 @@ def check_proxy(proxy_line, exit_ip=None):
         or (ip2.get("as_name") if ip2 else None),
         "company": (ipinfo.get("company") if ipinfo else None)
         or (ip2.get("isp") if ip2 else None),
-        "country": ipinfo.get("country") if ipinfo else None,
-        "country_code": ipinfo.get("country_code") if ipinfo else None,
-        "region": ipinfo.get("region") if ipinfo else None,
-        "city": ipinfo.get("city") if ipinfo else None,
-        "postal_code": ipinfo.get("postal_code") if ipinfo else None,
-        "timezone": ipinfo.get("timezone") if ipinfo else None,
+        "country": (ipinfo.get("country") if ipinfo else None)
+        or (ip2.get("country") if ip2 else None),
+        "country_code": (ipinfo.get("country_code") if ipinfo else None)
+        or (ip2.get("country_code") if ip2 else None),
+        "region": (ipinfo.get("region") if ipinfo else None)
+        or (ip2.get("region") if ip2 else None),
+        "city": (ipinfo.get("city") if ipinfo else None)
+        or (ip2.get("city") if ip2 else None),
+        "postal_code": (ipinfo.get("postal_code") if ipinfo else None)
+        or (ip2.get("postal_code") if ip2 else None),
+        "timezone": (ipinfo.get("timezone") if ipinfo else None)
+        or (ip2.get("timezone") if ip2 else None),
         "hostname": ipinfo.get("hostname") if ipinfo else None,
         "as_type": ipinfo.get("as_type") if ipinfo else None,
         "as_domain": ipinfo.get("as_domain") if ipinfo else None,
@@ -645,9 +790,13 @@ def check_proxy(proxy_line, exit_ip=None):
         "threat": ip2.get("threat") if ip2 else None,
         "domain": ip2.get("domain") if ip2 else None,
     }
-    # The UI's usage column reads summary["usage"][<provider>] by priority;
-    # surface the IP type there (e.g. "Residential", "Data Center").
-    summary["usage"] = {"IP2LOCATION": summary["ip_type"]} if summary["ip_type"] else {}
+    # The UI's usage column reads summary["usage"][<provider>] by priority.
+    # IP2Location's API has no usage_type, so fall back to privacy/ASN/ISP
+    # data that the other providers actually returned.
+    usage_source, usage_label = _usage_fallback(ip2, ipinfo, whoer)
+    if not summary["ip_type"] and usage_label:
+        summary["ip_type"] = usage_label
+    summary["usage"] = {usage_source: usage_label} if usage_source else {}
     summary["scamalytics_risk"] = (scam or {}).get("risk")
     summary["lite_mode"] = False
     summary["sources"] = "Scamalytics + IP2Location + IPinfo + Whoer (direct lookups, no relay)"

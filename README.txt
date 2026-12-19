@@ -7,7 +7,7 @@ FEATURES
 - Checks proxies concurrently to discover the public IP seen through each proxy.
 - Deduplicates repeated detected IPs before enrichment.
 - DB-IP Free API is batch queried for a whole run (documented batch API).
-- IP2Location.io uses its free single-IP endpoint in parallel; if you configure an IP2Location API key, the app will use the bulk endpoint when that plan supports it.
+- IP2Location.io uses its free JSON API endpoint (https://api.ip2location.io/) in parallel; if you configure IP2Location API key, requests are sent with that key, otherwise the shared keyless quota is used. The free API returns is_proxy/ASN/geo but not the old demo page's PX12 fields (fraud_score, proxy_type, threat), so those values are expected to be omitted.
 - Optional Scamalytics official API integration using credentials supplied through Render environment variables.
 - Results show which provider supplied each field.
 - Tapping/clicking a proxy or detected-IP cell copies the exact value to the clipboard.
@@ -23,7 +23,7 @@ If you prefer to accept Render's normal cold start, simply delete .github/workfl
 ENVIRONMENT VARIABLES (RENDER)
 - APP_PASSWORD: private app login password.
 - FLASK_SECRET_KEY: long random secret for authentication tokens.
-- IP2LOCATION_API_KEY: optional free-plan key. Without it the keyless endpoint is used.
+- IP2LOCATION_API_KEY: optional key for https://api.ip2location.io/. Without it the app makes keyless requests, which share a 1,000 queries/day keyless limit across all keyless users. The free API does not return PX12 fields (fraud_score, proxy_type, threat); missing values in those columns are expected.
 - SCAMALYTICS_ENDPOINT: optional official API endpoint supplied by Scamalytics.
 - SCAMALYTICS_API_TOKEN: optional Scamalytics API token.
 
