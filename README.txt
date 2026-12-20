@@ -7,11 +7,11 @@ FEATURES
 - Checks proxies concurrently to discover the public IP seen through each proxy.
 - Deduplicates repeated detected IPs before enrichment.
 - DB-IP Free API is batch queried for a whole run (documented batch API).
-- VPNAPI.io (https://vpnapi.io/) replaces IP2Location. It calls the official JSON API and requires VPNAPI_API_KEY; without a key the VPNAPI column is reported as unavailable instead of falling back to scraping. It shows VPN / Proxy / Tor / Relay flags. The free tier is 1,000 checks/day, and 429s are reported as unavailable rather than treated as "No".
+- IP2Proxy (https://www.ip2proxy.com/) is the proxy/VPN detection provider. It reads the keyless PX12 demo page (https://www.ip2proxy.com/demo?ip=...) and shows Proxy Type (VPN, Tor, residential/public/web proxy, data center, etc.), Fraud Score, Last Seen, ISP, and Usage Type. No API key is required; HTTP errors, rate limits, or an unexpected page are reported as unavailable instead of "No".
 - IPLogs.com (https://iplogs.com/) is a separate keyless provider: POST https://iplogs.com/v1/check with {"ip": "..."}. Free tier: 2,000 full checks/day per calling IP and 60 requests/minute. After the daily cap it can still answer HTTP 200 in "fast" mode without live probes; the UI labels this "fast" so it is not mistaken for a live-probed check.
 - Optional Scamalytics official API integration using credentials supplied through Render environment variables.
 - Results show which provider supplied each field.
-- Tapping/clicking a proxy or detected-IP cell copies the exact value to the clipboard.
+- Tapping/clicking a proxy or detected-IP cell copies that value; the IP2Proxy verdict cell copies the full proxy line.
 - Health endpoint: /healthz.
 - Optional GitHub Actions keepalive pings /healthz every 10 minutes.
 
@@ -24,24 +24,24 @@ If you prefer to accept Render's normal cold start, simply delete .github/workfl
 ENVIRONMENT VARIABLES (RENDER)
 - APP_PASSWORD: private app login password.
 - FLASK_SECRET_KEY: long random secret for authentication tokens.
-- VPNAPI_API_KEY: vpnapi.io API key (required for the VPNAPI column). Without it, VPNAPI reports unavailable ("VPNAPI_API_KEY is not set") and no scraping fallback is attempted. The free tier is 1,000 checks/day.
+- IP2Proxy requires no API key. Its keyless PX12 demo page is queried per exit IP; HTTP errors, rate limits, and unexpected pages are reported as unavailable.
 - IPLogs.com requires no API key; its 2,000 full checks/day limit is per calling IP and resets daily. On Render's shared outbound IP, the cap may downgrade checks to "fast" mode (HTTP 200, mode="fast", no live probes); the UI shows a fast marker/tooltip.
 - SCAMALYTICS_ENDPOINT: optional official API endpoint supplied by Scamalytics.
 - SCAMALYTICS_API_TOKEN: optional Scamalytics API token.
 
 SECURITY
-- Raw proxy credentials are never sent to vpnapi.io, IPLogs.com, DB-IP, or Scamalytics. Only the detected IP is sent to enrichment providers.
-- VPNAPI_API_KEY is redacted from errors and never included in returned JSON.
+- Raw proxy credentials are never sent to ip2proxy.com, IPLogs.com, DB-IP, or Scamalytics. Only the detected IP is sent to enrichment providers.
+- IP2Proxy has no API key.
 - Do not log, screenshot, or commit real proxy credentials.
-- Keep APP_PASSWORD, FLASK_SECRET_KEY and provider API tokens in Render environment variables only.
+- Keep APP_PASSWORD, FLASK_SECRET_KEY, and optional Scamalytics tokens in Render environment variables only.
 
 SCRAPING
-- VPNAPI.io is used only through its official JSON API. The demo-widget scraper was removed; without VPNAPI_API_KEY the provider reports unavailable. Expired keys, 401/403 responses and 429 quota errors become "unavailable" provider errors without leaking the key.
+- IP2Proxy is read from its public keyless PX12 demo result table (https://www.ip2proxy.com/demo?ip=...). Its official API requires a key and new registrations are closed. Only the server-rendered result table is parsed; no browser or JavaScript is used. HTTP errors, rate limits, and unexpected pages become "unavailable" rather than "No".
 - IPLogs.com is consumed through its official keyless HTTP API, not scraped.
 - Scamalytics' July 3, 2026 Terms expressly prohibit automated scraping/data extraction without prior written consent. Its official API and free bulk portal are the appropriate routes. DB-IP also provides an official batch API. The existing Scamalytics lookup is unchanged in this update.
 
 ATTRIBUTION
-- VPNAPI.io (https://vpnapi.io/) and IPLogs.com (https://iplogs.com/) provide the VPNAPI and IPLogs columns; the UI includes links to both. DB-IP's free API/database also has attribution/licensing requirements.
+- IP2Proxy (https://www.ip2proxy.com/) and IPLogs.com (https://iplogs.com/) provide the IP2Proxy and IPLogs columns; the UI includes links to both. IP2Proxy demo data comes from its PX12 database. DB-IP's free API/database also has attribution/licensing requirements.
 
 DEPLOY
 Build: pip install -r requirements.txt

@@ -1,5 +1,4 @@
 import json
-import os
 import pathlib
 import unittest
 from unittest.mock import patch
@@ -7,22 +6,40 @@ from unittest.mock import patch
 import checker
 
 
-VPN_PAYLOAD = {
-    "ip": "8.8.8.8",
-    "security": {"vpn": True, "proxy": True, "tor": False, "relay": False},
-    "location": {
-        "city": "Mountain View",
-        "region": "California",
-        "country": "United States",
-        "country_code": "US",
-        "time_zone": "America/Los_Angeles",
-    },
-    "network": {
-        "network": "8.8.8.0/24",
-        "autonomous_system_number": "AS15169",
-        "autonomous_system_organization": "GOOGLE",
-    },
-}
+def _ip2proxy_page(rows):
+    cells = "".join(
+        f"<tr><td><strong>{label}</strong></td><td>{value}</td></tr>"
+        for label, value in rows.items()
+    )
+    return (
+        "<html><body><h2>IP2Proxy Proxy Detection Result</h2>"
+        '<table class="table"><tbody>' + cells + "</tbody></table></body></html>"
+    )
+
+
+def _ip2proxy_rows(**overrides):
+    rows = {
+        "IP Address": "174.91.207.217",
+        "Proxy Type": (
+            'RES <small><a href="#proxytype">[click here for details]</a></small>'
+        ),
+        "Country Code": "CA",
+        "Country Name": "Canada",
+        "Region Name": "Quebec",
+        "City Name": "Montreal",
+        "ISP": "Bell Canada",
+        "Domain": "bell.ca",
+        "Usage Type": "(ISP) Fixed Line ISP",
+        "ASN": "AS577",
+        "AS": "Bell Canada",
+        "Last Seen": "21 days ago",
+        "Threat": "-",
+        "Provider": "-",
+        "Fraud Score": "40",
+    }
+    rows.update(overrides)
+    return rows
+
 
 IPLOGS_TOR_PAYLOAD = {
     "score": 0.95,
@@ -57,79 +74,112 @@ IPLOGS_TOR_PAYLOAD = {
 }
 
 
-class VpnApiTests(unittest.TestCase):
-    def test_official_payload_maps_flags_and_label(self):
-        fields = checker._parse_vpnapi_payload(VPN_PAYLOAD)
-        self.assertTrue(fields["detected"])
-        self.assertEqual(fields["label"], "Yes (VPN / Proxy)")
-        self.assertEqual(fields["asn"], "AS15169")
-        self.assertEqual(fields["as_org"], "GOOGLE")
-        self.assertEqual(fields["country_code"], "US")
-        self.assertEqual(fields["timezone"], "America/Los_Angeles")
+class IP2ProxyTests(unittest.TestCase):
+    def test_demo_table_maps_residential_proxy_fields(self):
+        fields = checker._parse_ip2proxy_html(_ip2proxy_page(_ip2proxy_rows()))
+        self.assertIs(fields["detected"], True)
+        self.assertEqual(fields["label"], "Residential Proxy (40)")
+        self.assertEqual(fields["proxy_type"], "RES")
+        self.assertEqual(fields["proxy_type_label"], "Residential Proxy")
+        self.assertEqual(fields["fraud_score"], 40)
+        self.assertEqual(fields["ip"], "174.91.207.217")
+        self.assertEqual(fields["asn"], "AS577")
+        self.assertEqual(fields["as_name"], "Bell Canada")
+        self.assertEqual(fields["isp"], "Bell Canada")
+        self.assertEqual(fields["domain"], "bell.ca")
+        self.assertEqual(fields["usage_type"], "(ISP) Fixed Line ISP")
+        self.assertEqual(fields["country_code"], "CA")
+        self.assertEqual(fields["country"], "Canada")
+        self.assertEqual(fields["region"], "Quebec")
+        self.assertEqual(fields["city"], "Montreal")
+        self.assertEqual(fields["last_seen"], "21 days ago")
+        self.assertNotIn("threat", fields)
+        self.assertNotIn("provider", fields)
 
-    def test_all_false_flags_is_no_but_missing_flags_are_not_no(self):
-        payload = {"ip": "8.8.8.8", "security": {
-            "vpn": False, "proxy": False, "tor": False, "relay": False}}
-        fields = checker._parse_vpnapi_payload(payload)
-        self.assertIs(fields["detected"], False)
-        self.assertEqual(fields["label"], "No")
-        partial = {"ip": "8.8.8.8", "security": {"vpn": False}}
-        fields = checker._parse_vpnapi_payload(partial)
-        self.assertIsNone(fields["detected"])
-        self.assertIsNone(fields["label"])
+    def test_proxy_types_and_no_proxy_state(self):
+        for code, score, label in (
+            ("VPN", "90", "VPN (90)"),
+            ("TOR", "100", "Tor (100)"),
+            ("DCH", "0", "Data Center (0)"),
+            ("PUB", "35", "Public Proxy (35)"),
+        ):
+            page = _ip2proxy_page(_ip2proxy_rows(**{
+                "Proxy Type": code, "Fraud Score": score,
+            }))
+            fields = checker._parse_ip2proxy_html(page)
+            self.assertIs(fields["detected"], True)
+            self.assertEqual(fields["label"], label)
+            self.assertEqual(fields["proxy_type"], code)
 
-    def test_missing_security_object_is_an_error(self):
-        with self.assertRaisesRegex(ValueError, "Invalid API key"):
-            checker._parse_vpnapi_payload({"message": "Invalid API key."})
-        with self.assertRaisesRegex(ValueError, "no security object"):
-            checker._parse_vpnapi_payload({"ip": "8.8.8.8"})
+        clean = checker._parse_ip2proxy_html(_ip2proxy_page(_ip2proxy_rows(**{
+            "Proxy Type": "No VPN or Proxy Detected",
+            "Fraud Score": "0",
+            "Last Seen": "-",
+        })))
+        self.assertIs(clean["detected"], False)
+        self.assertEqual(clean["label"], "No")
+        self.assertNotIn("proxy_type", clean)
+        self.assertEqual(clean["fraud_score"], 0)
+        self.assertNotIn("last_seen", clean)
 
-    def test_missing_key_is_unavailable_without_fetching(self):
-        with patch.dict(os.environ, {"VPNAPI_API_KEY": ""}, clear=False), \
-                patch.object(checker, "_fetch") as fetch:
-            with self.assertRaisesRegex(ValueError, "^VPNAPI_API_KEY is not set$"):
-                checker._lookup_vpnapi("8.8.8.8")
-        fetch.assert_not_called()
+    def test_unexpected_page_or_missing_result_is_an_error(self):
+        with self.assertRaisesRegex(ValueError, "unexpected page"):
+            checker._parse_ip2proxy_html("<html><body>no table</body></html>")
+        rows = _ip2proxy_rows()
+        del rows["Proxy Type"]
+        with self.assertRaisesRegex(ValueError, "no proxy result"):
+            checker._parse_ip2proxy_html(_ip2proxy_page(rows))
 
-    def test_official_api_401_redacts_key(self):
-        secret = "super-secret-vpnapi-key"
+    def test_lookup_uses_keyless_demo_url(self):
         captured = {}
 
         def fake_fetch(url, **kwargs):
             captured["url"] = url
-            return json.dumps({"message": "Invalid API key."}), 401
+            captured.update(kwargs)
+            return _ip2proxy_page(_ip2proxy_rows()), 200
 
-        with patch.dict(os.environ, {"VPNAPI_API_KEY": secret}, clear=False), \
-                patch.object(checker, "_fetch", side_effect=fake_fetch):
-            with self.assertRaises(ValueError) as ctx:
-                checker._lookup_vpnapi("8.8.8.8")
-        message = str(ctx.exception)
-        self.assertIn("HTTP 401", message)
-        self.assertIn("VPNAPI_API_KEY", message)
-        self.assertNotIn(secret, message)
-        self.assertIn("key=", captured["url"])
+        with patch.object(checker, "_fetch", side_effect=fake_fetch):
+            fields = checker._lookup_ip2proxy("174.91.207.217")
+        self.assertEqual(
+            captured["url"],
+            "https://www.ip2proxy.com/demo?ip=174.91.207.217",
+        )
+        self.assertIn("text/html", captured["headers"]["Accept"])
+        self.assertIs(captured["allow_http_error"], True)
+        self.assertEqual(fields["label"], "Residential Proxy (40)")
 
-    def test_official_api_request_error_redacts_key(self):
-        secret = "super-secret-vpnapi-key"
-        with patch.dict(os.environ, {"VPNAPI_API_KEY": secret}, clear=False), \
-                patch.object(checker, "_fetch", side_effect=ValueError(
-                    f"curl failed for https://vpnapi.io/api/8.8.8.8?key={secret}")):
-            with self.assertRaises(ValueError) as ctx:
-                checker._lookup_vpnapi("8.8.8.8")
-        message = str(ctx.exception)
-        self.assertNotIn(secret, message)
-        self.assertIn("key=***", message)
+        ipv6_page = _ip2proxy_page(_ip2proxy_rows(**{
+            "IP Address": "2001:4860:4860::8888",
+            "Proxy Type": "DCH",
+            "Fraud Score": "3",
+        }))
+        with patch.object(checker, "_fetch", return_value=(ipv6_page, 200)) as fetch:
+            checker._lookup_ip2proxy("2001:4860:4860::8888")
+        self.assertIn(
+            "ip=2001%3A4860%3A4860%3A%3A8888",
+            fetch.call_args.args[0],
+        )
 
-    def test_official_api_success_and_invalid_json(self):
-        with patch.dict(os.environ, {"VPNAPI_API_KEY": "test-key"}, clear=False), \
-                patch.object(checker, "_fetch", return_value=(json.dumps(VPN_PAYLOAD), 200)):
-            result = checker._lookup_vpnapi("8.8.8.8")
-        self.assertEqual(result["mode"], "official-api")
-        self.assertEqual(result["label"], "Yes (VPN / Proxy)")
-        with patch.dict(os.environ, {"VPNAPI_API_KEY": "test-key"}, clear=False), \
-                patch.object(checker, "_fetch", return_value=("not json", 200)):
-            with self.assertRaisesRegex(ValueError, "invalid JSON"):
-                checker._lookup_vpnapi("8.8.8.8")
+    def test_http_errors_report_unavailable(self):
+        for status, hint in (
+            (429, "rate limit exceeded"),
+            (403, "forbidden"),
+            (500, "unexpected response"),
+        ):
+            with patch.object(checker, "_fetch", return_value=("error", status)):
+                with self.assertRaises(ValueError) as ctx:
+                    checker._lookup_ip2proxy("8.8.8.8")
+            message = str(ctx.exception)
+            self.assertIn(f"HTTP {status}", message)
+            self.assertIn(hint, message)
+
+    def test_request_error_is_wrapped(self):
+        with patch.object(checker, "_fetch", side_effect=ValueError("timed out")):
+            with self.assertRaisesRegex(
+                ValueError, "ip2proxy.com demo request failed: timed out"
+            ):
+                checker._lookup_ip2proxy("8.8.8.8")
+
 
 class IPLogsTests(unittest.TestCase):
     def test_tor_payload_maps_flags_score_signals_and_rate_limit(self):
@@ -202,15 +252,19 @@ class IPLogsTests(unittest.TestCase):
 class UsageAndSummaryTests(unittest.TestCase):
     def test_usage_fallback_priority(self):
         iplogs = {"proxy_type": "residential", "is_vpn": True}
-        vpnapi = {"vpn": True}
+        ip2proxy = {"proxy_type": "RES", "isp": "Bell Canada"}
         ipinfo = {"privacy": {"hosting": True}}
         self.assertEqual(
-            checker._usage_fallback(vpnapi, iplogs, ipinfo, {}),
+            checker._usage_fallback(ip2proxy, iplogs, ipinfo, {}),
             ("IPLOGS", "Residential Proxy"),
         )
         self.assertEqual(
-            checker._usage_fallback({"tor": True}, None, ipinfo, {}),
-            ("VPNAPI", "Tor"),
+            checker._usage_fallback({"proxy_type": "TOR"}, None, ipinfo, {}),
+            ("IP2PROXY", "Tor"),
+        )
+        self.assertEqual(
+            checker._usage_fallback({"isp": "Bell Canada"}, None, ipinfo, {}),
+            ("IP2PROXY", "ISP: Bell Canada"),
         )
         self.assertEqual(
             checker._usage_fallback(None, None, ipinfo, {}),
@@ -221,7 +275,7 @@ class UsageAndSummaryTests(unittest.TestCase):
             (None, None),
         )
 
-    def test_summary_replaces_ip2location_with_vpnapi_and_iplogs(self):
+    def test_summary_replaces_ip2location_with_ip2proxy_and_iplogs(self):
         ipinfo = {
             "asn": "AS15169",
             "organization": "Google LLC",
@@ -236,9 +290,20 @@ class UsageAndSummaryTests(unittest.TestCase):
             "anonymization": {"residential_proxy": False},
             "anycast": False,
         }
-        vpnapi = {
-            "vpn": True, "proxy": False, "tor": False, "relay": False,
-            "detected": True, "label": "Yes (VPN)", "mode": "official-api",
+        ip2proxy = {
+            "proxy_type": "RES",
+            "proxy_type_label": "Residential Proxy",
+            "fraud_score": 40,
+            "detected": True,
+            "label": "Residential Proxy (40)",
+            "asn": "AS15169",
+            "isp": "Google LLC",
+            "as_name": "Google LLC",
+            "domain": "google.com",
+            "country": "United States",
+            "country_code": "US",
+            "region": "California",
+            "city": "Mountain View",
         }
         iplogs = {
             "verdict": "vpn_detected", "score": 0.8, "score_100": 80,
@@ -251,35 +316,46 @@ class UsageAndSummaryTests(unittest.TestCase):
         }
         with patch.object(checker, "_lookup_ipinfo", return_value=ipinfo), \
                 patch.object(checker, "_lookup_scamalytics", return_value={"score": 12, "risk": "Low"}), \
-                patch.object(checker, "_lookup_vpnapi", return_value=vpnapi), \
+                patch.object(checker, "_lookup_ip2proxy", return_value=ip2proxy), \
                 patch.object(checker, "_lookup_iplogs", return_value=iplogs), \
                 patch.object(checker, "_lookup_whoer_ip", return_value={"proxy": False}):
             result = checker.check_proxy("8.8.8.8")
         summary = result["summary"]
         providers = summary["providers"]
         self.assertNotIn("IP2LOCATION", providers)
-        self.assertEqual(providers["VPNAPI"]["status"], "ok")
+        self.assertNotIn("VPNAPI", providers)
+        self.assertEqual(providers["IP2PROXY"]["status"], "ok")
+        self.assertEqual(providers["IP2PROXY"]["label"], "Residential Proxy (40)")
+        self.assertEqual(providers["IP2PROXY"]["fraud_score"], 40)
         self.assertEqual(providers["IPLOGS"]["status"], "ok")
         self.assertEqual(providers["IPLOGS"]["label"], "VPN (residential, 80)")
         self.assertEqual(summary["scores"]["IPLOGS"], 80)
         self.assertNotIn("IP2LOCATION", summary["scores"])
         self.assertEqual(summary["usage"], {"IPLOGS": "Residential Proxy"})
         self.assertEqual(summary["ip_type"], "Residential Proxy")
-        self.assertIn("VPNAPI", summary["factors"]["proxy"])
+        self.assertIn("IP2PROXY", summary["factors"]["proxy"])
+        self.assertNotIn("VPNAPI", summary["factors"]["proxy"])
         self.assertIn("IPLOGS", summary["factors"]["proxy"])
-        self.assertIs(summary["vpnapi"]["detected"], True)
-        self.assertEqual(summary["vpnapi"]["label"], "Yes (VPN)")
+        self.assertIs(summary["ip2proxy"]["detected"], True)
+        self.assertEqual(summary["ip2proxy"]["label"], "Residential Proxy (40)")
+        self.assertIn("IP2Proxy", summary["sources"])
+        self.assertNotIn("VPNAPI", summary["sources"])
         self.assertNotIn("ip2location", summary)
+        self.assertNotIn("vpnapi", summary)
 
 
 class TemplateTests(unittest.TestCase):
-    def test_template_has_vpnapi_and_iplogs_and_no_ip2location(self):
+    def test_template_has_ip2proxy_and_iplogs_and_no_vpnapi_or_ip2location(self):
         html = (pathlib.Path(__file__).resolve().parents[1]
                 / "templates" / "index.html").read_text(encoding="utf-8")
-        self.assertIn("<th title=\"vpnapi.io", html)
+        self.assertIn('<th title="IP2Proxy', html)
+        self.assertIn("ip2proxy.com", html)
+        self.assertIn("IP2PROXY", html)
+        self.assertIn("IP2Proxy", html)
         self.assertIn("<th title=\"iplogs.com", html)
-        self.assertIn("VPNAPI", html)
         self.assertIn("IPLogs", html)
+        self.assertNotIn("VPNAPI", html)
+        self.assertNotIn("vpnapi", html)
         self.assertNotIn("IP2Location", html)
         self.assertNotIn("IP2LOCATION", html)
 

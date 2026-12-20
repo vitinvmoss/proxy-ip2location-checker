@@ -40,8 +40,11 @@ const torResult={
       IPinfo:{status:'ok',privacy:{vpn:true,proxy:true,tor:true,relay:false,hosting:false},
         anonymization:{residential_proxy:false}},
       SCAMALYTICS:{status:'ok',score:33,risk:'Medium'},
-      VPNAPI:{status:'ok',label:'Yes (VPN / Tor / Proxy)',detected:true,
-        vpn:true,proxy:true,tor:true,relay:false,mode:'official-api'},
+      IP2PROXY:{status:'ok',label:'Tor (100)',detected:true,proxy_type:'TOR',
+        proxy_type_label:'Tor',fraud_score:100,country:'Sweden',
+        country_code:'SE',region:'Stockholm',city:'Stockholm',
+        isp:'Foreningen for digitala fri- och rattigheter',
+        last_seen:'1 day ago'},
       IPLOGS:{status:'ok',label:'Tor (95)',verdict:'vpn_detected',score:0.95,
         score_100:95,is_vpn:true,is_proxy:true,is_tor:true,is_relay:false,
         is_hosting:false,fast:false,mode:null,probed:true,
@@ -49,29 +52,31 @@ const torResult={
       WHOER:{status:'ok',proxy:true},
     },
     scores:{SCAMALYTICS:33,IPLOGS:95},
-    factors:{proxy:{SCAMALYTICS:'Medium',VPNAPI:true,IPLOGS:true}},
-    sources:'Scamalytics + VPNAPI + IPLogs + IPinfo + Whoer (direct lookups, no relay)',
+    factors:{proxy:{SCAMALYTICS:'Medium',IP2PROXY:true,IPLOGS:true}},
+    sources:'Scamalytics + IP2Proxy + IPLogs + IPinfo + Whoer (direct lookups, no relay)',
   },
 };
 
-test('table and details show VPNAPI and IPLogs alongside existing providers',()=>{
+test('table and details show IP2Proxy and IPLogs alongside existing providers',()=>{
   const {rows,details}=render(torResult);
   assert.equal((rows.match(/<td/g)||[]).length,17);
-  assert.match(rows,/Yes \(VPN \/ Tor \/ Proxy\)/);
-  assert.match(rows,/<td class="copy" onclick='cp\("171\.25\.193\.25"\)' title="Click to copy full proxy">Yes \(VPN \/ Tor \/ Proxy\)/);
-  assert.match(rows,/vpnapi\.io/);
+  assert.match(rows,/Tor \(100\)/);
+  assert.match(rows,/<td class="copy" onclick='cp\("171\.25\.193\.25"\)' title="Click to copy full proxy">Tor \(100\)/);
+  assert.match(rows,/ip2proxy\.com/);
   assert.match(rows,/Tor \(95\)/);
   assert.match(rows,/iplogs\.com/);
   assert.match(rows,/IPLOGS/);
-  assert.match(rows,/Scamalytics \+ VPNAPI \+ IPLogs \+ IPinfo \+ Whoer/);
-  assert.match(details,/VPN \/ Proxy \(VPNAPI\)/);
-  assert.match(details,/<h4>VPNAPI<\/h4>/);
+  assert.match(rows,/Scamalytics \+ IP2Proxy \+ IPLogs \+ IPinfo \+ Whoer/);
+  assert.match(details,/VPN \/ Proxy \(IP2Proxy\)/);
+  assert.match(details,/<h4>IP2PROXY<\/h4>/);
   assert.match(details,/<h4>IPLOGS<\/h4>/);
+  assert.doesNotMatch(rows,/VPNAPI|vpnapi/);
+  assert.doesNotMatch(details,/VPNAPI|vpnapi/);
   assert.doesNotMatch(rows,/IP2Location|IP2LOCATION/);
   assert.doesNotMatch(details,/IP2Location|IP2LOCATION/);
 });
 
-test('unavailable VPNAPI and fast IPLogs are marked and errors are escaped',()=>{
+test('unavailable IP2Proxy and fast IPLogs are marked and errors are escaped',()=>{
   const result={
     proxy:'8.8.8.8',status:'online',
     summary:{
@@ -82,7 +87,7 @@ test('unavailable VPNAPI and fast IPLogs are marked and errors are escaped',()=>
         IPinfo:{status:'ok',privacy:{hosting:true},
           anonymization:{residential_proxy:false}},
         SCAMALYTICS:{status:'ok',score:0,risk:'Low'},
-        VPNAPI:{status:'unavailable',error:'<img src=x onerror=alert(1)>',
+        IP2PROXY:{status:'unavailable',error:'<img src=x onerror=alert(1)>',
           label:null,detected:null},
         IPLOGS:{status:'ok',label:'Clean (0) · fast',verdict:'clean',score:0,
           score_100:0,is_vpn:false,is_proxy:false,is_tor:false,is_relay:false,
@@ -90,8 +95,8 @@ test('unavailable VPNAPI and fast IPLogs are marked and errors are escaped',()=>
         WHOER:{status:'ok',proxy:false},
       },
       scores:{SCAMALYTICS:0,IPLOGS:0},
-      factors:{proxy:{SCAMALYTICS:'Low',VPNAPI:null,IPLOGS:false}},
-      sources:'Scamalytics + VPNAPI + IPLogs + IPinfo + Whoer (direct lookups, no relay)',
+      factors:{proxy:{SCAMALYTICS:'Low',IP2PROXY:null,IPLOGS:false}},
+      sources:'Scamalytics + IP2Proxy + IPLogs + IPinfo + Whoer (direct lookups, no relay)',
     },
   };
   const {rows,details}=render(result);
@@ -104,6 +109,6 @@ test('unavailable VPNAPI and fast IPLogs are marked and errors are escaped',()=>
   assert.doesNotMatch(details,/<img/);
   assert.match(details,/&lt;img src=x onerror=alert\(1\)&gt;/);
   assert.match(details,/fast/);
-  assert.match(details,/<h4>VPNAPI<\/h4>/);
+  assert.match(details,/<h4>IP2PROXY<\/h4>/);
   assert.match(details,/<h4>IPLOGS<\/h4>/);
 });

@@ -134,7 +134,7 @@ class TimeoutTests(unittest.TestCase):
         with patch.object(checker, "LOOKUP_HARD_CAP", 0.05), \
                 patch.object(checker, "_lookup_ipinfo", side_effect=lambda _: release.wait(2)), \
                 patch.object(checker, "_lookup_scamalytics", return_value={"score": 12}), \
-                patch.object(checker, "_lookup_vpnapi", return_value={"vpn": True, "proxy": False, "tor": False, "relay": False, "detected": True, "label": "Yes (VPN)", "mode": "official-api"}), \
+                patch.object(checker, "_lookup_ip2proxy", return_value={"proxy_type": "RES", "proxy_type_label": "Residential Proxy", "fraud_score": 40, "detected": True, "label": "Residential Proxy (40)"}), \
                 patch.object(checker, "_lookup_iplogs", return_value={"verdict": "clean", "score": 0.1, "score_100": 10, "detected": False, "label": "Clean (10)", "is_hosting": True}), \
                 patch.object(checker, "_lookup_whoer_ip", return_value={"proxy": False}):
             try:
@@ -145,8 +145,8 @@ class TimeoutTests(unittest.TestCase):
                 release.set()
         providers = result["summary"]["providers"]
         self.assertEqual(providers["SCAMALYTICS"]["score"], 12)
-        self.assertEqual(providers["VPNAPI"]["status"], "ok")
-        self.assertIs(providers["VPNAPI"]["vpn"], True)
+        self.assertEqual(providers["IP2PROXY"]["status"], "ok")
+        self.assertEqual(providers["IP2PROXY"]["proxy_type"], "RES")
         self.assertEqual(providers["IPLOGS"]["status"], "ok")
         self.assertEqual(providers["IPLOGS"]["score_100"], 10)
         self.assertEqual(providers["IPinfo"]["status"], "unavailable")
