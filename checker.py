@@ -1,4 +1,4 @@
-"""Direct provider checker: Scamalytics + IP2Proxy + IPLogs + IPinfo + RDAP/WHOIS.
+"""Direct provider checker: Scamalytics + IP2Proxy + IPLogs + IPinfo + Whoer.
 
 Flow per proxy:
   1. Detect the proxy's exit IP by curling through the proxy (curl supports
@@ -6,12 +6,12 @@ Flow per proxy:
   2. Run direct (non-proxied) HTTPS lookups against the exit IP in
      parallel: ipinfo.io, scamalytics.com/ip/<ip>, ip2proxy.com's keyless
      PX12 demo page, iplogs.com's keyless /v1/check probe API, whoer.com,
-     rdap.org's keyless RDAP/WHOIS service, and optional IPQS with a key.
+     and optional IPQS with a key.
 
-WHOIS provides the registrant/network range; red flags combine privacy/proxy
-tags, Scamalytics residential-proxy/external-blacklist data, country
-disagreement, and optional IPQS recent_abuse. This bypasses
-ipinfo.check.place (the IPQuality relay whose Cloudflare WAF caused
+Red flags group duplicate provider signals into one flag per issue: residential
+proxy, Tor, VPN/proxy, hosting/data center, recent abuse, blacklists, elevated
+risk scores, crawler tags, country disagreement, and network conflict. This
+bypasses ipinfo.check.place (the IPQuality relay whose Cloudflare WAF caused
 lite-mode partial results) entirely.
 """
 
@@ -58,7 +58,6 @@ _SCAM_RISK_RE = re.compile(r"(Very High|High|Medium|Low)\s+Risk")
 IP2PROXY_DEMO_URL = "https://www.ip2proxy.com/demo"
 IP2PROXY_DEMO_UA = "Mozilla/5.0"
 IPLOGS_CHECK_URL = "https://iplogs.com/v1/check"
-RDAP_IP_URL = "https://rdap.org/ip/"
 IPQS_API_URL = "https://ipqualityscore.com/api/json/ip"
 
 _IP2PROXY_TYPE_LABELS = {
@@ -716,198 +715,6 @@ def _parse_scamalytics_html(page):
     }
 
 
-# --- RDAP / WHOIS ---
-
-def _whois_network_type(registrant, name, remarks):
-    text = " ".join(
-        part for part in [registrant, name, " ".join(remarks or [])] if part
-    ).lower()
-    if re.search(r"\btor\b|tornet|tor exit|tor project", text):
-        return "Tor"
-    if any(key in text for key in ("mobile", "wireless", "cellular")):
-        return "Mobile"
-    hosting_keys = (
-        "hosting", "data center", "datacenter", "cloud", "server", "colo",
-        "amazon", "aws", "microsoft", "azure", "digitalocean", "linode",
-        "vultr", "hetzner", "ovh", "leaseweb", "contabo", "oracle", "alibaba",
-        "tencent", "google cloud",
-    )
-    if any(key in text for key in hosting_keys):
-        return "Hosting / Data Center"
-    isp_keys = (
-        "telecom", "communications", "cable", "dsl", "broadband", "fiber",
-        "fibre", "internet", "isp", "telephone", "network", "sympatico",
-    )
-    if any(key in text for key in isp_keys):
-        return "ISP / Broadband"
-    if any(key in text for key in ("university", "college", "education", "school")):
-        return "Education"
-    if any(key in text for key in ("government", "municipal", "federal")):
-        return "Government"
-    return "Unknown"
-
-
-def _vcard_text(value):
-    if isinstance(value, str):
-        return value.strip() or None
-    if isinstance(value, list):
-        parts = [str(part).strip() for part in value if str(part).strip()]
-        return " ".join(parts) or None
-    return None
-
-
-def _rdap_entity_info(entity):
-    info = {
-        "handle": entity.get("handle"),
-        "roles": [r for r in (entity.get("roles") or []) if isinstance(r, str)],
-        "fn": None,
-        "org": None,
-        "email": None,
-    }
-    vcard = entity.get("vcardArray")
-    if not isinstance(vcard, list) or len(vcard) < 2 or not isinstance(vcard[1], list):
-        return info
-    for item in vcard[1]:
-        if not isinstance(item, list) or len(item) < 4:
-            continue
-        key, value = item[0], item[3]
-        if key == "fn":
-            info["fn"] = _vcard_text(value)
-        elif key == "org":
-            info["org"] = _vcard_text(value)
-        elif key == "email":
-            info["email"] = _vcard_text(value)
-    return info
-
-
-def _walk_rdap_entities(entities, out):
-    for entity in entities or []:
-        if not isinstance(entity, dict):
-            continue
-        info = _rdap_entity_info(entity)
-        out.append(info)
-        _walk_rdap_entities(entity.get("entities"), out)
-
-
-def _looks_like_registry_handle(value):
-    text = (value or "").strip()
-    upper = text.upper()
-    if not text:
-        return True
-    if upper.endswith("-MNT") or upper.startswith("ORG-") or "RIPE-NCC" in upper:
-        return True
-    if " " not in text and any(char.isdigit() for char in text) and upper == text:
-        return True
-    return False
-
-
-def _parse_rdap(payload):
-    if not isinstance(payload, dict):
-        raise ValueError("rdap.org returned invalid JSON")
-
-    entities = []
-    _walk_rdap_entities(payload.get("entities"), entities)
-    registrant_entries = [
-        entry for entry in entities
-        if "registrant" in entry.get("roles", []) and entry.get("fn")
-    ]
-    useful_registrants = [
-        entry for entry in registrant_entries
-        if not _looks_like_registry_handle(entry["fn"])
-    ] or registrant_entries
-    chosen_registrant = max(
-        useful_registrants, key=lambda entry: len(entry["fn"]), default=None
-    )
-    registrant = chosen_registrant["fn"] if chosen_registrant else None
-
-    abuse_emails = []
-    for entry in entities:
-        email = entry.get("email")
-        if "abuse" in entry.get("roles", []) and email and email not in abuse_emails:
-            abuse_emails.append(email)
-
-    events = {}
-    for event in payload.get("events") or []:
-        if not isinstance(event, dict):
-            continue
-        action = _text_or_none(event.get("eventAction"))
-        date = _text_or_none(event.get("eventDate"))
-        if action and date:
-            events[action.lower()] = date
-
-    remarks = []
-    for remark in payload.get("remarks") or []:
-        if not isinstance(remark, dict):
-            continue
-        for description in remark.get("description") or []:
-            text_value = _text_or_none(description)
-            if text_value:
-                remarks.append(text_value)
-
-    cidrs = []
-    for cidr in payload.get("cidr0_cidrs") or []:
-        if not isinstance(cidr, dict):
-            continue
-        prefix = cidr.get("v4prefix") or cidr.get("v6prefix")
-        length = cidr.get("length")
-        if prefix and isinstance(length, int):
-            cidrs.append(f"{prefix}/{length}")
-
-    start = _text_or_none(payload.get("startAddress"))
-    end = _text_or_none(payload.get("endAddress"))
-    range_text = f"{start} - {end}" if start and end else start or end
-    name = _text_or_none(payload.get("name"))
-    raw_type = _text_or_none(payload.get("type"))
-    country_code = _normalize_country(payload.get("country"))
-
-    return {
-        "name": name,
-        "handle": _text_or_none(payload.get("handle")),
-        "type": raw_type,
-        "registrant": registrant,
-        "organization": registrant,
-        "registrants": [entry["fn"] for entry in registrant_entries],
-        "country_code": country_code,
-        "range": range_text,
-        "cidr": ", ".join(cidrs) or range_text,
-        "registered": events.get("registration"),
-        "last_changed": events.get("last changed"),
-        "network_status": payload.get("status") if isinstance(payload.get("status"), list) else None,
-        "abuse_email": abuse_emails[0] if abuse_emails else None,
-        "abuse_emails": abuse_emails,
-        "network_type": _whois_network_type(registrant, name, remarks),
-        "remarks": remarks,
-        "ip_version": _text_or_none(payload.get("ipVersion")),
-        "parent_handle": _text_or_none(payload.get("parentHandle")),
-    }
-
-
-def _lookup_whois(ip):
-    url = RDAP_IP_URL + urllib.parse.quote(ip, safe=":")
-    try:
-        body, status = _fetch(
-            url,
-            headers={"Accept": "application/rdap+json, application/json"},
-            allow_http_error=True,
-        )
-    except Exception as exc:
-        raise ValueError("rdap.org request failed: " + sanitize_error(exc)) from None
-    if status != 200:
-        if status == 404:
-            hint = "no RDAP record found"
-        elif status == 429:
-            hint = "rate limit exceeded - try again later"
-        elif status == 403:
-            hint = "forbidden - request blocked"
-        else:
-            hint = "unexpected response"
-        raise ValueError(f"rdap.org HTTP {status}: {hint}")
-    payload = _json_or_none(body)
-    if not isinstance(payload, dict):
-        raise ValueError("rdap.org returned invalid JSON")
-    return _parse_rdap(payload)
-
-
 # --- optional IPQualityScore API (recent_abuse) ---
 
 def _redact_secret(value, secret):
@@ -1474,19 +1281,16 @@ def _usage_fallback(ip2proxy, iplogs, ipinfo, whoer):
     return None, None
 
 
-def _network_verification(whois, ipinfo, scam, ip2proxy, iplogs, whoer=None):
-    """Combine WHOIS and provider tags into a conservative network verdict.
+def _network_verification(ipinfo, scam, ip2proxy, iplogs, whoer=None):
+    """Combine provider tags into a conservative network verdict.
 
-    A WHOIS allocation alone cannot prove residential use, so this reports the
-    underlying network class plus the evidence, and checks whether providers
-    agree on the country.
+    Reports the underlying network class plus the evidence, and checks whether
+    providers agree on the country. No single provider proves residential use.
     """
-    whois = whois or {}
     ipinfo = ipinfo or {}
     scam = scam or {}
     ip2proxy = ip2proxy or {}
     iplogs = iplogs or {}
-    whoer = whoer or {}
 
     country_codes = {}
     for source, value in (
@@ -1495,7 +1299,6 @@ def _network_verification(whois, ipinfo, scam, ip2proxy, iplogs, whoer=None):
         ("IPLOGS", (iplogs.get("ip_info") or {}).get("country_code")
          or iplogs.get("country_code")),
         ("SCAMALYTICS", scam.get("country_code")),
-        ("WHOIS", whois.get("country_code")),
     ):
         code = _normalize_country(value)
         if code:
@@ -1551,17 +1354,11 @@ def _network_verification(whois, ipinfo, scam, ip2proxy, iplogs, whoer=None):
     if scam.get("datacenter") is True or scam.get("residential_datacenter") is True:
         add_evidence("Scamalytics", "datacenter tag")
 
-    add_evidence("WHOIS registrant", whois.get("registrant"))
-    add_evidence("WHOIS network", whois.get("name"))
-    add_evidence("WHOIS type", whois.get("network_type"))
-
-    whois_type = whois.get("network_type") or ""
     tor = (
         ip2_type == "TOR"
         or ipinfo_privacy.get("tor") is True
         or iplogs.get("is_tor") is True
         or scam_proxy_analysis.get("Tor Exit Node") is True
-        or whois_type == "Tor"
     )
     hosting = (
         ipinfo_as_type == "hosting"
@@ -1574,14 +1371,12 @@ def _network_verification(whois, ipinfo, scam, ip2proxy, iplogs, whoer=None):
         or scam.get("residential_datacenter") is True
         or scam_proxy_analysis.get("Datacenter") is True
         or scam_proxy_analysis.get("Server") is True
-        or whois_type == "Hosting / Data Center"
     )
     mobile = (
         "mobile" in ip2_usage
         or "(mob)" in ip2_usage
         or iplogs_info_type == "mobile"
         or any(key in scam_connection for key in ("mobile", "cellular", "wireless"))
-        or whois_type == "Mobile"
     )
     isp = (
         ipinfo_as_type == "isp"
@@ -1593,7 +1388,6 @@ def _network_verification(whois, ipinfo, scam, ip2proxy, iplogs, whoer=None):
             "dsl", "fttx", "cable", "fiber", "fibre", "wireless", "mobile",
             "cellular", "satellite", "dialup", "isdn",
         ))
-        or whois_type in ("ISP / Broadband", "Mobile")
     )
     residential_proxy = (
         (ipinfo.get("anonymization") or {}).get("residential_proxy") is True
@@ -1610,8 +1404,6 @@ def _network_verification(whois, ipinfo, scam, ip2proxy, iplogs, whoer=None):
         network_class = "Mobile"
     elif isp:
         network_class = "ISP / Broadband"
-    elif whois_type and whois_type != "Unknown":
-        network_class = whois_type
     else:
         network_class = "Unknown"
 
@@ -1632,51 +1424,87 @@ def _network_verification(whois, ipinfo, scam, ip2proxy, iplogs, whoer=None):
     }
 
 
-def _build_red_flags(ipinfo, scam, ip2proxy, iplogs, whoer, ipqs, whois, network):
-    """Return de-duplicated, source-labelled red flags for the exit IP."""
-    flags = []
-    seen = set()
+def _build_red_flags(ipinfo, scam, ip2proxy, iplogs, whoer, ipqs, network):
+    """Return grouped, source-labelled red flags for the exit IP.
 
-    def add(source, label, severity="warn", key=None):
-        if not label:
-            return
-        flag_key = key or f"{source}:{label}"
-        if flag_key in seen:
-            return
-        seen.add(flag_key)
-        flags.append({
-            "key": flag_key,
-            "source": source,
-            "label": label,
-            "severity": severity,
-        })
-
+    Providers often report the same underlying fact (for example IP2Proxy,
+    Scamalytics and IPinfo all reporting a residential proxy). Group those
+    signals into one flag so the count reflects distinct issues.
+    """
     ipinfo = ipinfo or {}
-    privacy = ipinfo.get("privacy") or {}
-    for key, label in (
-        ("vpn", "VPN"), ("proxy", "Proxy"), ("tor", "Tor"),
-        ("relay", "Relay"), ("hosting", "Hosting"),
-    ):
-        if privacy.get(key) is True:
-            add(
-                "IPinfo",
-                f"{label} tag",
-                "high" if key in ("vpn", "proxy", "tor") else "warn",
-                f"ipinfo_{key}",
-            )
-    if (ipinfo.get("anonymization") or {}).get("residential_proxy") is True:
-        add("IPinfo", "Residential proxy detected", "high", "ipinfo_residential")
-
+    scam = scam or {}
     ip2proxy = ip2proxy or {}
+    iplogs = iplogs or {}
+    whoer = whoer or {}
+    ipqs = ipqs or {}
+    network = network or {}
+
+    groups = {}
+    order = [
+        "residential_proxy", "tor", "vpn_proxy", "hosting",
+        "recent_abuse", "blacklist", "risk_score", "crawler",
+        "country_mismatch", "network_conflict",
+    ]
+    titles = {
+        "residential_proxy": "Residential proxy",
+        "tor": "Tor",
+        "vpn_proxy": "VPN / proxy",
+        "hosting": "Hosting / data center",
+        "recent_abuse": "Recent abuse",
+        "blacklist": "Blacklisted",
+        "risk_score": "Elevated risk score",
+        "crawler": "Crawler / bot",
+        "country_mismatch": "Country mismatch",
+        "network_conflict": "Network conflict",
+    }
+    default_severity = {
+        "residential_proxy": "high",
+        "tor": "high",
+        "vpn_proxy": "high",
+        "hosting": "warn",
+        "recent_abuse": "high",
+        "blacklist": "high",
+        "risk_score": "warn",
+        "crawler": "info",
+        "country_mismatch": "warn",
+        "network_conflict": "warn",
+    }
+    source_priority = ["IP2PROXY", "SCAMALYTICS", "IPinfo", "IPLOGS", "WHOER", "IPQS", "NETWORK"]
+    severity_rank = {"info": 0, "warn": 1, "high": 2}
+
+    def add(key, source, detail, severity=None):
+        if not detail:
+            return
+        group = groups.setdefault(key, {
+            "sources": [],
+            "details": [],
+            "severity": default_severity.get(key, "warn"),
+        })
+        if source and source not in group["sources"]:
+            group["sources"].append(source)
+        if detail not in group["details"]:
+            group["details"].append(detail)
+        level = severity or default_severity.get(key, "warn")
+        if severity_rank.get(level, 1) > severity_rank.get(group["severity"], 1):
+            group["severity"] = level
+
+    # IP2Proxy: primary proxy/VPN/residential classification.
     ip2_type = (ip2proxy.get("proxy_type") or "").upper()
-    ip2_label = ip2proxy.get("label") or ip2proxy.get("proxy_type_label")
-    if ip2proxy.get("detected") is True and ip2_label:
-        add(
-            "IP2PROXY",
-            ip2_label,
-            "warn" if ip2_type == "DCH" else "high",
-            "ip2proxy_detected",
-        )
+    ip2_label = ip2proxy.get("label") or ip2proxy.get("proxy_type_label") or ip2_type
+    ip2_usage = (ip2proxy.get("usage_type") or "").lower()
+    if ip2_type == "RES":
+        add("residential_proxy", "IP2PROXY", f"IP2Proxy: {ip2_label}")
+    elif ip2_type == "TOR":
+        add("tor", "IP2PROXY", f"IP2Proxy: {ip2_label}")
+    elif ip2_type == "DCH" or (
+        ip2proxy.get("detected") is True
+        and any(key in ip2_usage for key in ("data center", "datacenter", "hosting", "(dch)", "transit"))
+    ):
+        add("hosting", "IP2PROXY", f"IP2Proxy: {ip2_label}")
+    elif ip2_type in ("SES", "AIC"):
+        add("crawler", "IP2PROXY", f"IP2Proxy: {ip2_label}")
+    elif ip2proxy.get("detected") is True:
+        add("vpn_proxy", "IP2PROXY", f"IP2Proxy: {ip2_label}")
     ip2_score = ip2proxy.get("fraud_score")
     if (
         isinstance(ip2_score, (int, float))
@@ -1685,132 +1513,182 @@ def _build_red_flags(ipinfo, scam, ip2proxy, iplogs, whoer, ipqs, whois, network
         and ip2proxy.get("detected") is not True
     ):
         add(
+            "risk_score",
             "IP2PROXY",
-            f"Fraud score {ip2_score}",
+            f"IP2Proxy: fraud score {ip2_score}",
             "high" if ip2_score >= 75 else "warn",
-            "ip2proxy_fraud",
         )
 
-    iplogs = iplogs or {}
-    if iplogs.get("detected") is True:
-        add(
-            "IPLOGS",
-            iplogs.get("label") or "Proxy detected",
-            "high",
-            "iplogs_detected",
-        )
-    if iplogs.get("is_hosting") is True:
-        add("IPLOGS", "Hosting tag", "warn", "iplogs_hosting")
-    if iplogs.get("is_crawler") is True:
-        add("IPLOGS", "Crawler tag", "info", "iplogs_crawler")
-    if iplogs.get("is_satellite") is True:
-        add("IPLOGS", "Satellite tag", "info", "iplogs_satellite")
-
-    scam = scam or {}
+    # Scamalytics: residential-proxy, blacklist, proxy tags, and risk score.
+    scam_proxy_analysis = scam.get("proxy_analysis") or {}
     if scam.get("residential_proxy") is True:
-        detail = "Residential proxy"
-        extras = []
-        if scam.get("last_proxy_provider"):
-            extras.append(str(scam["last_proxy_provider"]))
+        detail = scam.get("last_proxy_provider") or "residential proxy"
         if scam.get("residential_score") is not None:
-            extras.append(f"score {scam['residential_score']}")
-        if extras:
-            detail += " (" + ", ".join(extras) + ")"
-        add("SCAMALYTICS", detail, "high", "scam_residential")
+            detail += f" (score {scam['residential_score']})"
+        add("residential_proxy", "SCAMALYTICS", f"Scamalytics: {detail}")
+    hosting_bits = []
     if scam.get("datacenter") is True or scam.get("residential_datacenter") is True:
-        add("SCAMALYTICS", "Datacenter tag", "warn", "scam_datacenter")
-
+        hosting_bits.append("datacenter")
+    if scam_proxy_analysis.get("Server") is True:
+        hosting_bits.append("Server")
+    if hosting_bits:
+        add("hosting", "SCAMALYTICS", "Scamalytics: " + ", ".join(hosting_bits))
+    scam_proxy_bits = [
+        key for key in ("Anonymizing VPN", "Public Proxy", "Web Proxy")
+        if scam_proxy_analysis.get(key) is True
+    ]
+    if scam_proxy_bits:
+        add("vpn_proxy", "SCAMALYTICS", "Scamalytics: " + ", ".join(scam_proxy_bits))
+    if scam_proxy_analysis.get("Tor Exit Node") is True:
+        add("tor", "SCAMALYTICS", "Scamalytics: Tor Exit Node")
+    if scam_proxy_analysis.get("Search Engine Robot") is True:
+        add("crawler", "SCAMALYTICS", "Scamalytics: Search Engine Robot")
     external_hits = [
         name for name, value in (scam.get("external_blacklists") or {}).items()
         if value is True
     ]
     if external_hits:
-        add(
-            "SCAMALYTICS",
-            "External blacklist: " + ", ".join(external_hits),
-            "high",
-            "scam_external_blacklist",
-        )
+        add("blacklist", "SCAMALYTICS", "Scamalytics: " + ", ".join(external_hits))
     elif scam.get("is_blacklisted_external") is True:
-        add("SCAMALYTICS", "External blacklist hit", "high", "scam_external_blacklist")
-
-    scam_proxy_analysis = scam.get("proxy_analysis") or {}
-    for key in (
-        "Anonymizing VPN", "Tor Exit Node", "Server", "Public Proxy",
-        "Web Proxy", "Search Engine Robot",
-    ):
-        if scam_proxy_analysis.get(key) is True:
-            add(
-                "SCAMALYTICS",
-                key,
-                "high" if key in ("Anonymizing VPN", "Tor Exit Node", "Public Proxy", "Web Proxy") else "warn",
-                "scam_pa_" + re.sub(r"[^a-z0-9]+", "_", key.lower()).strip("_"),
-            )
-
+        add("blacklist", "SCAMALYTICS", "Scamalytics: external blacklist hit")
     scam_score = scam.get("score")
     if (
         isinstance(scam_score, (int, float))
         and not isinstance(scam_score, bool)
         and scam_score >= 20
     ):
-        label = f"Fraud score {scam_score}"
+        detail = f"Scamalytics: {scam_score}"
         if scam.get("risk"):
-            label += f" ({scam['risk']})"
-        add(
-            "SCAMALYTICS",
-            label,
-            "high" if scam_score >= 60 else "warn",
-            "scam_score",
-        )
+            detail += f" ({scam['risk']})"
+        add("risk_score", "SCAMALYTICS", detail, "high" if scam_score >= 60 else "warn")
 
-    whoer = whoer or {}
+    # IPinfo: privacy and residential-proxy tags.
+    privacy = ipinfo.get("privacy") or {}
+    ipinfo_proxy = [
+        label for key, label in (
+            ("vpn", "VPN"), ("proxy", "Proxy"), ("relay", "Relay"),
+        ) if privacy.get(key) is True
+    ]
+    if ipinfo_proxy:
+        add("vpn_proxy", "IPinfo", "IPinfo: " + ", ".join(ipinfo_proxy))
+    if privacy.get("tor") is True:
+        add("tor", "IPinfo", "IPinfo: Tor")
+    if privacy.get("hosting") is True:
+        add("hosting", "IPinfo", "IPinfo: hosting")
+    if (ipinfo.get("as_type") or "").lower() == "hosting":
+        add("hosting", "IPinfo", "IPinfo: AS type hosting")
+    if (ipinfo.get("anonymization") or {}).get("residential_proxy") is True:
+        add("residential_proxy", "IPinfo", "IPinfo: residential proxy")
+
+    # IPLogs: proxy, Tor, hosting, residential, and crawler tags.
+    iplogs_proxy = [
+        label for key, label in (
+            ("is_vpn", "VPN"), ("is_proxy", "Proxy"), ("is_relay", "Relay"),
+        ) if iplogs.get(key) is True
+    ]
+    if iplogs.get("is_tor") is True:
+        add("tor", "IPLOGS", "IPLogs: Tor")
+    if iplogs_proxy:
+        add("vpn_proxy", "IPLOGS", "IPLogs: " + ", ".join(iplogs_proxy))
+    if iplogs.get("is_hosting") is True:
+        add("hosting", "IPLOGS", "IPLogs: hosting")
+    iplogs_info = iplogs.get("ip_info") or {}
+    iplogs_info_type = (iplogs_info.get("type") or "").lower()
+    if iplogs_info_type in ("datacenter", "hosting"):
+        add("hosting", "IPLOGS", f"IPLogs: {iplogs_info_type}")
+    iplogs_proxy_type = (iplogs.get("proxy_type") or "").lower()
+    if iplogs_proxy_type == "residential":
+        add("residential_proxy", "IPLOGS", "IPLogs: residential proxy")
+    if iplogs.get("is_crawler") is True:
+        add("crawler", "IPLOGS", "IPLogs: crawler")
+    if iplogs.get("is_satellite") is True:
+        add("crawler", "IPLOGS", "IPLogs: satellite")
+    iplogs_specific = (
+        any(iplogs.get(key) is True for key in (
+            "is_vpn", "is_proxy", "is_tor", "is_relay", "is_hosting",
+            "is_crawler", "is_satellite",
+        ))
+        or iplogs_proxy_type == "residential"
+    )
+    if iplogs.get("detected") is True and not iplogs_specific:
+        add("vpn_proxy", "IPLOGS", "IPLogs: " + (iplogs.get("label") or "proxy detected"))
+
+    # Whoer: per-IP proxy/VPN verdict and blacklist flag.
     if whoer.get("proxy") is True:
-        detail = "Proxy detected"
+        detail = "Whoer: proxy detected"
         if whoer.get("risk_score") is not None:
             detail += f" (risk {whoer['risk_score']})"
-        add("WHOER", detail, "warn", "whoer_proxy")
+        add("vpn_proxy", "WHOER", detail)
     if whoer.get("anonymous_vpn") is True:
-        add("WHOER", "Anonymous VPN", "high", "whoer_vpn")
+        add("vpn_proxy", "WHOER", "Whoer: anonymous VPN")
     if whoer.get("blacklisted") is True:
-        add("WHOER", "Blacklisted", "high", "whoer_blacklisted")
+        add("blacklist", "WHOER", "Whoer: blacklisted")
 
-    ipqs = ipqs or {}
-    if ipqs.get("recent_abuse") is True:
-        add("IPQS", "Recent abuse", "high", "ipqs_recent_abuse")
-    for key, label in (("tor", "Tor"), ("vpn", "VPN"), ("proxy", "Proxy"), ("hosting", "Hosting")):
-        if ipqs.get(key) is True:
-            add(
-                "IPQS",
-                label,
-                "high" if key in ("tor", "vpn", "proxy") else "warn",
-                f"ipqs_{key}",
-            )
+    # Optional IPQS: recent abuse is the primary signal; other tags join groups.
     ipqs_score = ipqs.get("fraud_score")
-    if (
+    if ipqs.get("recent_abuse") is True:
+        detail = "IPQS: recent_abuse=true"
+        if ipqs_score is not None:
+            detail += f" (fraud score {ipqs_score})"
+        add("recent_abuse", "IPQS", detail)
+    elif (
         isinstance(ipqs_score, (int, float))
         and not isinstance(ipqs_score, bool)
         and ipqs_score >= 75
     ):
-        add("IPQS", f"Fraud score {ipqs_score}", "high", "ipqs_fraud")
+        add("risk_score", "IPQS", f"IPQS: fraud score {ipqs_score}", "high")
+    if ipqs.get("tor") is True:
+        add("tor", "IPQS", "IPQS: Tor")
+    ipqs_proxy = [
+        label for key, label in (("vpn", "VPN"), ("proxy", "Proxy"))
+        if ipqs.get(key) is True
+    ]
+    if ipqs_proxy:
+        add("vpn_proxy", "IPQS", "IPQS: " + ", ".join(ipqs_proxy))
+    if ipqs.get("hosting") is True:
+        add("hosting", "IPQS", "IPQS: hosting")
+    if ipqs.get("is_crawler") is True:
+        add("crawler", "IPQS", "IPQS: crawler")
 
-    whois = whois or {}
-    if whois.get("network_type") == "Hosting / Data Center":
-        registrant = whois.get("registrant") or whois.get("name") or "registrant"
-        add("WHOIS", f"Registrant looks like hosting ({registrant})", "warn", "whois_hosting")
+    # Cross-provider checks.
     if network.get("country_match") is False:
         parts = [
             f"{source}={code}"
             for source, code in sorted((network.get("country_codes") or {}).items())
         ]
-        add("NETWORK", "Country mismatch: " + ", ".join(parts), "warn", "country_mismatch")
+        add("country_mismatch", "NETWORK", ", ".join(parts))
     if network.get("disguised_datacenter") is True:
         add(
+            "network_conflict",
             "NETWORK",
             "Hosting indicators conflict with residential-proxy signals",
-            "warn",
-            "network_conflict",
         )
 
+    # A Tor exit node is often hosted in a data center, and Scamalytics may
+    # list "Tor exit nodes" under its residential-proxy section. Generic
+    # VPN/proxy tags are also redundant once Tor is confirmed.
+    if network.get("tor") is True:
+        groups.pop("hosting", None)
+        groups.pop("residential_proxy", None)
+        groups.pop("vpn_proxy", None)
+
+    flags = []
+    for key in order:
+        group = groups.get(key)
+        if not group:
+            continue
+        sources = sorted(
+            group["sources"],
+            key=lambda name: source_priority.index(name)
+            if name in source_priority else len(source_priority),
+        )
+        flags.append({
+            "key": key,
+            "source": " + ".join(sources),
+            "label": f"{titles[key]} — " + "; ".join(group["details"]),
+            "severity": group["severity"],
+            "details": group["details"],
+        })
     return flags
 
 
@@ -1856,7 +1734,6 @@ def check_proxy(proxy_line, exit_ip=None):
         f_ip2proxy = pool.submit(_safe, _lookup_ip2proxy, exit_ip)
         f_iplogs = pool.submit(_safe, _lookup_iplogs, exit_ip)
         f_whoer = pool.submit(_safe, _lookup_whoer_ip, exit_ip)
-        f_whois = pool.submit(_safe, _lookup_whois, exit_ip)
         f_ipqs = pool.submit(_safe, _lookup_ipqs, exit_ip)
         f_live = pool.submit(_safe, _whoer_live, proxy_url(proxy)) if proxy else None
         ipinfo, ipinfo_err = _await_lookup(f_ipinfo, deadline)
@@ -1864,7 +1741,6 @@ def check_proxy(proxy_line, exit_ip=None):
         ip2proxy, ip2proxy_err = _await_lookup(f_ip2proxy, deadline)
         iplogs, iplogs_err = _await_lookup(f_iplogs, deadline)
         whoer, whoer_err = _await_lookup(f_whoer, deadline)
-        whois, whois_err = _await_lookup(f_whois, deadline)
         ipqs, ipqs_err = _await_lookup(f_ipqs, deadline)
         live, live_err = _await_lookup(f_live, deadline) if f_live else (None, None)
     finally:
@@ -1883,7 +1759,6 @@ def check_proxy(proxy_line, exit_ip=None):
     if not isinstance(iplogs_info, dict):
         iplogs_info = {}
     ip2proxy_info = ip2proxy or {}
-    whois_info = whois or {}
     ipqs_info = ipqs or {}
     scam_info = scam or {}
     scam_asn = scam_info.get("asn")
@@ -1905,14 +1780,12 @@ def check_proxy(proxy_line, exit_ip=None):
         or ip2proxy_info.get("isp")
         or ip2proxy_info.get("as_name")
         or ((whoer or {}).get("isp"))
-        or scam_info.get("isp")
-        or whois_info.get("registrant"),
+        or scam_info.get("isp"),
         "company": (ipinfo.get("company") if ipinfo else None)
         or iplogs_info.get("org")
         or ip2proxy_info.get("isp")
         or ip2proxy_info.get("as_name")
-        or scam_info.get("organization")
-        or whois_info.get("registrant"),
+        or scam_info.get("organization"),
         "country": (ipinfo.get("country") if ipinfo else None)
         or ip2proxy_info.get("country")
         or iplogs_info.get("country")
@@ -1920,8 +1793,7 @@ def check_proxy(proxy_line, exit_ip=None):
         "country_code": (ipinfo.get("country_code") if ipinfo else None)
         or ip2proxy_info.get("country_code")
         or iplogs_info.get("country_code")
-        or scam_info.get("country_code")
-        or whois_info.get("country_code"),
+        or scam_info.get("country_code"),
         "region": (ipinfo.get("region") if ipinfo else None)
         or ip2proxy_info.get("region")
         or scam_info.get("region"),
@@ -1939,8 +1811,7 @@ def check_proxy(proxy_line, exit_ip=None):
         or ip2proxy_info.get("domain"),
         "as_route": ipinfo.get("as_route") if ipinfo else None,
         "abuse_email": (ipinfo.get("abuse_email") if ipinfo else None)
-        or iplogs_info.get("abuse_contact")
-        or whois_info.get("abuse_email"),
+        or iplogs_info.get("abuse_contact"),
         "ip_type": None,
     }
 
@@ -2015,25 +1886,8 @@ def check_proxy(proxy_line, exit_ip=None):
         "neighborhood_risk": scam_info.get("neighborhood_risk"),
         "neighborhood_isp": scam_info.get("neighborhood_isp"),
     }
-    summary["whois"] = {
-        "name": whois_info.get("name"),
-        "handle": whois_info.get("handle"),
-        "type": whois_info.get("type"),
-        "registrant": whois_info.get("registrant"),
-        "organization": whois_info.get("organization"),
-        "registrants": whois_info.get("registrants"),
-        "country_code": whois_info.get("country_code"),
-        "range": whois_info.get("range"),
-        "cidr": whois_info.get("cidr"),
-        "registered": whois_info.get("registered"),
-        "last_changed": whois_info.get("last_changed"),
-        "network_type": whois_info.get("network_type"),
-        "abuse_email": whois_info.get("abuse_email"),
-        "abuse_emails": whois_info.get("abuse_emails"),
-        "error": whois_err,
-    }
     summary["network"] = _network_verification(
-        whois, ipinfo, scam, ip2proxy, iplogs, whoer
+        ipinfo, scam, ip2proxy, iplogs, whoer
     )
     summary["ipqs_configured"] = bool(_ipqs_api_key())
     summary["ipqs"] = {
@@ -2048,9 +1902,9 @@ def check_proxy(proxy_line, exit_ip=None):
         "error": ipqs_err,
     }
     summary["red_flags"] = _build_red_flags(
-        ipinfo, scam, ip2proxy, iplogs, whoer, ipqs, whois, summary["network"]
+        ipinfo, scam, ip2proxy, iplogs, whoer, ipqs, summary["network"]
     )
-    red_flag_notes = []
+    coverage_notes = []
     for label, error in (
         ("IPQS", ipqs_err),
         ("Scamalytics", scam_err),
@@ -2059,11 +1913,15 @@ def check_proxy(proxy_line, exit_ip=None):
         ("Whoer", whoer_err),
         ("IPinfo", ipinfo_err),
     ):
-        if error:
-            red_flag_notes.append(f"{label}: {error}")
-    summary["red_flags_note"] = "; ".join(red_flag_notes)
+        if not error:
+            continue
+        if label == "IPQS" and "insufficient credits" in str(error).lower():
+            coverage_notes.append("IPQS: credits exhausted (free plan limit)")
+        else:
+            coverage_notes.append(f"{label}: {error}")
+    summary["coverage_notes"] = coverage_notes
     summary["lite_mode"] = False
-    sources = "Scamalytics + IP2Proxy + IPLogs + IPinfo + Whoer + RDAP/WHOIS"
+    sources = "Scamalytics + IP2Proxy + IPLogs + IPinfo + Whoer"
     if ipqs:
         sources += " + IPQS"
     summary["sources"] = sources + " (direct lookups, no relay)"
@@ -2178,29 +2036,6 @@ def check_proxy(proxy_line, exit_ip=None):
             live_detail=(live or {}).get("detail"),
             error=whoer_err or live_err,
         ),
-        "WHOIS": _provider_entry(
-            "ok" if whois else "unavailable",
-            error=whois_err,
-            name=whois_info.get("name"),
-            handle=whois_info.get("handle"),
-            type=whois_info.get("type"),
-            registrant=whois_info.get("registrant"),
-            organization=whois_info.get("organization"),
-            registrants=whois_info.get("registrants"),
-            country_code=whois_info.get("country_code"),
-            range=whois_info.get("range"),
-            cidr=whois_info.get("cidr"),
-            registered=whois_info.get("registered"),
-            last_changed=whois_info.get("last_changed"),
-            network_status=whois_info.get("network_status"),
-            network_type=whois_info.get("network_type"),
-            abuse_email=whois_info.get("abuse_email"),
-            abuse_emails=whois_info.get("abuse_emails"),
-            ip_version=whois_info.get("ip_version"),
-            parent_handle=whois_info.get("parent_handle"),
-            remarks=whois_info.get("remarks"),
-            source="rdap.org",
-        ),
         "IPQS": _provider_entry(
             "ok" if ipqs else "unavailable",
             error=ipqs_err,
@@ -2233,7 +2068,7 @@ def check_proxy(proxy_line, exit_ip=None):
     # but flagged so the UI can explain the empty score columns.
     if (
         not ipinfo and not scam and not ip2proxy and not iplogs
-        and not whoer and not whois
+        and not whoer
     ):
         summary["providers_error"] = "All provider lookups failed for this exit IP."
 
