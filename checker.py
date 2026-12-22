@@ -53,6 +53,7 @@ _SCAM_SCORE_RE = re.compile(r"Fraud Score:\s*(\d+)")
 _SCAM_RISK_RE = re.compile(r"(Very High|High|Medium|Low)\s+Risk")
 
 IP2PROXY_DEMO_URL = "https://www.ip2proxy.com/demo"
+IP2PROXY_DEMO_UA = "Mozilla/5.0"
 IPLOGS_CHECK_URL = "https://iplogs.com/v1/check"
 
 _IP2PROXY_TYPE_LABELS = {
@@ -343,12 +344,12 @@ def _parse_header_file(text):
 
 
 def _fetch(url, headers=None, allow_http_error=False, method="GET",
-           data=None, return_headers=False):
+           data=None, return_headers=False, user_agent=UA):
     # curl bounds DNS, connection, TLS and the complete response body. urllib's
     # socket timeout does not bound DNS or a server slowly streaming its body.
     command = [
         "curl", "-sS", "--location", "--compressed",
-        "--max-time", str(LOOKUP_TIMEOUT), "--user-agent", UA,
+        "--max-time", str(LOOKUP_TIMEOUT), "--user-agent", user_agent,
     ]
     if method and method.upper() != "GET":
         command.extend(["--request", method.upper()])
@@ -654,6 +655,9 @@ def _lookup_ip2proxy(ip):
             url,
             headers={"Accept": "text/html,application/xhtml+xml"},
             allow_http_error=True,
+            # Cloudflare challenges a full Chrome UA from curl's TLS client.
+            # A minimal UA avoids the UA/TLS mismatch on this public demo.
+            user_agent=IP2PROXY_DEMO_UA,
         )
     except Exception as exc:
         raise ValueError(

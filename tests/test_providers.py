@@ -146,6 +146,7 @@ class IP2ProxyTests(unittest.TestCase):
         )
         self.assertIn("text/html", captured["headers"]["Accept"])
         self.assertIs(captured["allow_http_error"], True)
+        self.assertEqual(captured["user_agent"], checker.IP2PROXY_DEMO_UA)
         self.assertEqual(fields["label"], "Residential Proxy (40)")
 
         ipv6_page = _ip2proxy_page(_ip2proxy_rows(**{
