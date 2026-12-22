@@ -9,7 +9,10 @@ FEATURES
 - DB-IP Free API is batch queried for a whole run (documented batch API).
 - IP2Proxy (https://www.ip2proxy.com/) is the proxy/VPN detection provider. It reads the keyless PX12 demo page (https://www.ip2proxy.com/demo?ip=...) and shows Proxy Type (VPN, Tor, residential/public/web proxy, data center, etc.), Fraud Score, Last Seen, ISP, and Usage Type. No API key is required; HTTP errors, rate limits, or an unexpected page are reported as unavailable instead of "No".
 - IPLogs.com (https://iplogs.com/) is a separate keyless provider: POST https://iplogs.com/v1/check with {"ip": "..."}. Free tier: 2,000 full checks/day per calling IP and 60 requests/minute. After the daily cap it can still answer HTTP 200 in "fast" mode without live probes; the UI labels this "fast" so it is not mistaken for a live-probed check.
-- Optional Scamalytics official API integration using credentials supplied through Render environment variables.
+- RDAP/WHOIS (https://rdap.org/ip/...) is a keyless provider. It records the registrant, allocation/assignment, CIDR range, registration dates, abuse contact, and country (when the RIR publishes one). The WHOIS column shows the registrant and a conservative network class (ISP / Broadband, Mobile, Hosting / Data Center, Tor, or Unknown). RDAP alone cannot prove residential use, so the class also uses IPinfo AS type, IP2Proxy usage type, IPLogs IP type, and Scamalytics connection/ISP data. A missing/blocked RDAP response is shown as unavailable, never as a clean result.
+- Red Flags aggregates evidence rather than hiding it: IPinfo privacy/anonymization tags, IP2Proxy/Whoer/IPLogs proxy-VPN-Tor-hosting tags, Scamalytics residential-proxy/neighborhood context and external blacklists, country-code disagreement across providers, and optional IPQS recent_abuse. The table shows a count; Details lists each source/label and all network evidence.
+- Scamalytics' keyless IP page supplies the Fraud Score/Risk and, from the same request, residential-proxy status, last proxy provider, external-blacklist rows (Firehol, IP2ProxyLite, IPsum, Spamhaus, X4Bnet Spambot), proxy tags, and ISP/connection context. Scamalytics' Terms prohibit automated scraping; use its official API or bulk portal where required.
+- IPQS recent_abuse is optional. The keyless IPQS lookup page is Cloudflare-blocked, so it is only queried when IPQS_API_KEY is set. Without a key the Red Flags cell is marked "partial" and Details explains that IPQS was not checked.
 - Results show which provider supplied each field.
 - Tapping/clicking a proxy or detected-IP cell copies that value; the IP2Proxy verdict cell copies the full proxy line.
 - Health endpoint: /healthz.
@@ -28,20 +31,24 @@ ENVIRONMENT VARIABLES (RENDER)
 - IPLogs.com requires no API key; its 2,000 full checks/day limit is per calling IP and resets daily. On Render's shared outbound IP, the cap may downgrade checks to "fast" mode (HTTP 200, mode="fast", no live probes); the UI shows a fast marker/tooltip.
 - SCAMALYTICS_ENDPOINT: optional official API endpoint supplied by Scamalytics.
 - SCAMALYTICS_API_TOKEN: optional Scamalytics API token.
+- IPQS_API_KEY: optional IPQualityScore API key. When set, enables the IPQS recent_abuse/proxy/VPN/Tor/hosting lookup and its red flags. If unset, other checks still run and Red Flags is marked partial. The key is never written to results or error messages.
 
 SECURITY
-- Raw proxy credentials are never sent to ip2proxy.com, IPLogs.com, DB-IP, or Scamalytics. Only the detected IP is sent to enrichment providers.
-- IP2Proxy has no API key.
+- Raw proxy credentials are never sent to ip2proxy.com, IPLogs.com, DB-IP, Scamalytics, RDAP/WHOIS, or IPQS. Only the detected IP is sent to enrichment providers.
+- IP2Proxy and RDAP/WHOIS have no API key.
+- IPQS_API_KEY is optional; if used, keep it in Render environment variables only. Request errors are redacted so the key is not shown in results or logs.
 - Do not log, screenshot, or commit real proxy credentials.
-- Keep APP_PASSWORD, FLASK_SECRET_KEY, and optional Scamalytics tokens in Render environment variables only.
+- Keep APP_PASSWORD, FLASK_SECRET_KEY, optional IPQS_API_KEY, and optional Scamalytics tokens in Render environment variables only.
 
 SCRAPING
 - IP2Proxy is read from its public keyless PX12 demo result table (https://www.ip2proxy.com/demo?ip=...). Its official API requires a key and new registrations are closed. Only the server-rendered result table is parsed; no browser or JavaScript is used. HTTP errors, rate limits, and unexpected pages become "unavailable" rather than "No".
 - IPLogs.com is consumed through its official keyless HTTP API, not scraped.
-- Scamalytics' July 3, 2026 Terms expressly prohibit automated scraping/data extraction without prior written consent. Its official API and free bulk portal are the appropriate routes. DB-IP also provides an official batch API. The existing Scamalytics lookup is unchanged in this update.
+- RDAP/WHOIS is consumed through the official RDAP bootstrap service at rdap.org; no WHOIS port-43 scraping is used.
+- IPQS is consumed only through its official JSON API when IPQS_API_KEY is configured. Its keyless lookup page returns Cloudflare 403 and is not scraped.
+- Scamalytics' July 3, 2026 Terms expressly prohibit automated scraping/data extraction without prior written consent. Its official API and free bulk portal are the appropriate routes. The checker's existing keyless Scamalytics lookup now also reads the residential-proxy, external-blacklist, proxy-tag, and ISP/connection fields present on the same page; it does not make additional Scamalytics requests. DB-IP also provides an official batch API.
 
 ATTRIBUTION
-- IP2Proxy (https://www.ip2proxy.com/) and IPLogs.com (https://iplogs.com/) provide the IP2Proxy and IPLogs columns; the UI includes links to both. IP2Proxy demo data comes from its PX12 database. DB-IP's free API/database also has attribution/licensing requirements.
+- IP2Proxy (https://www.ip2proxy.com/) and IPLogs.com (https://iplogs.com/) provide the IP2Proxy and IPLogs columns; the UI includes links to both. IP2Proxy demo data comes from its PX12 database. RDAP/WHOIS data comes from the RIR RDAP services via https://rdap.org/, and the UI links to it. Optional IPQS data is shown only when IPQS_API_KEY is configured. DB-IP's free API/database also has attribution/licensing requirements.
 
 DEPLOY
 Build: pip install -r requirements.txt

@@ -250,6 +250,365 @@ class IPLogsTests(unittest.TestCase):
                 checker._lookup_iplogs("8.8.8.8")
 
 
+SCAMALYTICS_HTML = """
+<html><body>
+<div class="panel_title">Low Risk</div>
+<div class="score">Fraud Score: 5</div>
+<pre>"is_blacklisted_external": false</pre>
+<table>
+<tr><th class="title first" colspan="2">Operator</th></tr>
+<tr><th>Hostname</th><td>bras-base-mtrlpq4381w-grc-27-174-91-207-217.dsl.bell.ca</td></tr>
+<tr><th>ASN</th><td>577</td></tr>
+<tr><th>ISP Name</th><td><a href="/ip/isp/bell-canada">Bell Canada</a></td></tr>
+<tr><th>Organization Name</th><td>Sympatico HSE</td></tr>
+<tr><th>Connection type</th><td>fttx</td></tr>
+<tr><th class="title" colspan="2">Location</th></tr>
+<tr><th>Country Name</th><td>Canada</td></tr>
+<tr><th>Country Code</th><td>CA</td></tr>
+<tr><th>State / Province</th><td>Quebec</td></tr>
+<tr><th>City</th><td>Montreal</td></tr>
+<tr><th class="title" colspan="2">Datacenter</th></tr>
+<tr><td colspan="2" class="subtitle">Does the connecting device reside in a datacenter?</td></tr>
+<tr><th>Datacenter</th><td>Unknown</td></tr>
+<tr><th class="title" colspan="2">External Blacklists</th></tr>
+<tr><td colspan="2" class="subtitle">Is this IP address blacklisted?</td></tr>
+<tr><th>Firehol</th><td><div class="risk no">No</div></td></tr>
+<tr><th>IP2ProxyLite</th><td><div class="risk no">No</div></td></tr>
+<tr><th>IPsum</th><td><div class="risk no">No</div></td></tr>
+<tr><th>Spamhaus</th><td><div class="risk no">No</div></td></tr>
+<tr><th>X4Bnet Spambot</th><td><div class="risk no">No</div></td></tr>
+<tr><th class="title" colspan="2">Proxies</th></tr>
+<tr><th>Anonymizing VPN</th><td><div class="risk no">No</div></td></tr>
+<tr><th>Tor Exit Node</th><td><div class="risk no">No</div></td></tr>
+<tr><th>Server</th><td><div class="risk no">No</div></td></tr>
+<tr><th>Public Proxy</th><td><div class="risk no">No</div></td></tr>
+<tr><th>Web Proxy</th><td><div class="risk no">No</div></td></tr>
+<tr><th>Search Engine Robot</th><td><div class="risk no">No</div></td></tr>
+<tr><th class="title" colspan="2">Residential Proxy</th></tr>
+<tr><td colspan="2" class="subtitle">Is this IP part of a residential proxy network?</td></tr>
+<tr><th>Residential Proxy</th><td><div class="risk yes">Yes</div></td></tr>
+<tr><th>Datacenter</th><td><div class="risk no">No</div></td></tr>
+<tr><th>Last Proxy Provider</th><td>Databay residential</td></tr>
+<tr><th>First Seen</th><td>2026-10-28T21:00:00Z</td></tr>
+<tr><th>Last Seen</th><td>2026-12-21T07:00:00Z</td></tr>
+<tr><th>Days Seen</th><td>50</td></tr>
+<tr><th>Score</th><td>81</td></tr>
+</table>
+</body></html>
+"""
+
+
+def _rdap_payload(name, registrant, *, country=None, payload_type="ASSIGNMENT",
+                  abuse_email="abuse@example.net", nested_registrant=None):
+    entities = [
+        {
+            "handle": "REG-1",
+            "roles": ["registrant"],
+            "vcardArray": ["vcard", [["fn", {}, "text", registrant]]],
+            "entities": [
+                {
+                    "handle": "ABUSE-1",
+                    "roles": ["abuse"],
+                    "vcardArray": ["vcard", [
+                        ["fn", {}, "text", "Abuse"],
+                        ["email", {}, "text", abuse_email],
+                    ]],
+                }
+            ],
+        }
+    ]
+    if nested_registrant:
+        entities[0]["entities"].append({
+            "handle": "REG-2",
+            "roles": ["registrant"],
+            "vcardArray": ["vcard", [["fn", {}, "text", nested_registrant]]],
+        })
+    return {
+        "name": name,
+        "handle": "NET-TEST",
+        "type": payload_type,
+        "country": country,
+        "startAddress": "174.91.207.0",
+        "endAddress": "174.91.207.255",
+        "cidr0_cidrs": [{"v4prefix": "174.91.207.0", "length": 24}],
+        "events": [
+            {"eventAction": "registration", "eventDate": "2020-10-22T15:03:25-04:00"},
+            {"eventAction": "last changed", "eventDate": "2025-12-02T16:07:40-05:00"},
+        ],
+        "entities": entities,
+    }
+
+
+class ScamalyticsTests(unittest.TestCase):
+    def test_parses_residential_proxy_blacklists_and_neighborhood_context(self):
+        fields = checker._parse_scamalytics_html(SCAMALYTICS_HTML)
+        self.assertEqual(fields["score"], 5)
+        self.assertEqual(fields["risk"], "Low")
+        self.assertEqual(fields["isp"], "Bell Canada")
+        self.assertEqual(fields["organization"], "Sympatico HSE")
+        self.assertEqual(fields["connection_type"], "fttx")
+        self.assertEqual(fields["country_code"], "CA")
+        self.assertIs(fields["external_blacklists"]["Spamhaus"], False)
+        self.assertIs(fields["is_blacklisted_external"], False)
+        self.assertIs(fields["residential_proxy"], True)
+        self.assertIs(fields["residential_datacenter"], False)
+        self.assertEqual(fields["last_proxy_provider"], "Databay residential")
+        self.assertEqual(fields["residential_score"], 81)
+        self.assertEqual(fields["neighborhood_risk"], 5)
+        self.assertEqual(fields["neighborhood_isp"], "Bell Canada")
+        self.assertIs(fields["proxy_analysis"]["Tor Exit Node"], False)
+
+    def test_blacklist_hit_and_invalid_page(self):
+        page = SCAMALYTICS_HTML.replace(
+            '<tr><th>Spamhaus</th><td><div class="risk no">No</div></td></tr>',
+            '<tr><th>Spamhaus</th><td><div class="risk yes">Yes</div></td></tr>',
+        )
+        fields = checker._parse_scamalytics_html(page)
+        self.assertIs(fields["external_blacklists"]["Spamhaus"], True)
+        self.assertIs(fields["is_blacklisted_external"], True)
+        with self.assertRaisesRegex(ValueError, "no fraud score"):
+            checker._parse_scamalytics_html("<html>blocked</html>")
+
+
+class WhoisTests(unittest.TestCase):
+    def test_rdap_parses_assignments_and_prefers_full_registrant(self):
+        fields = checker._parse_rdap(_rdap_payload(
+            "HSE-DYNAMIC-1603393420-CA", "Sympatico HSE",
+            nested_registrant="Bell Canada",
+        ))
+        self.assertEqual(fields["registrant"], "Sympatico HSE")
+        self.assertIn("Bell Canada", fields["registrants"])
+        self.assertEqual(fields["cidr"], "174.91.207.0/24")
+        self.assertEqual(fields["range"], "174.91.207.0 - 174.91.207.255")
+        self.assertEqual(fields["network_type"], "ISP / Broadband")
+        self.assertEqual(fields["abuse_email"], "abuse@example.net")
+        self.assertEqual(fields["registered"], "2020-10-22T15:03:25-04:00")
+        self.assertEqual(fields["last_changed"], "2025-12-02T16:07:40-05:00")
+
+    def test_rdap_tor_network_and_country(self):
+        fields = checker._parse_rdap(_rdap_payload(
+            "SE-TORNET", "DFRI-MNT", country="SE", payload_type="ASSIGNED PI",
+            nested_registrant="Foreningen for digitala fri- och rattigheter",
+        ))
+        self.assertEqual(fields["registrant"], "Foreningen for digitala fri- och rattigheter")
+        self.assertEqual(fields["country_code"], "SE")
+        self.assertEqual(fields["network_type"], "Tor")
+
+    def test_lookup_uses_rdap_and_reports_http_errors(self):
+        captured = {}
+
+        def fake_fetch(url, **kwargs):
+            captured["url"] = url
+            captured.update(kwargs)
+            return json.dumps(_rdap_payload("HSE-DYNAMIC", "Sympatico HSE")), 200
+
+        with patch.object(checker, "_fetch", side_effect=fake_fetch):
+            fields = checker._lookup_whois("174.91.207.217")
+        self.assertEqual(captured["url"], "https://rdap.org/ip/174.91.207.217")
+        self.assertIn("application/rdap+json", captured["headers"]["Accept"])
+        self.assertIs(captured["allow_http_error"], True)
+        self.assertEqual(fields["registrant"], "Sympatico HSE")
+
+        with patch.object(checker, "_fetch", return_value=("rate limited", 429)):
+            with self.assertRaisesRegex(ValueError, "rdap.org HTTP 429: rate limit"):
+                checker._lookup_whois("8.8.8.8")
+        with patch.object(checker, "_fetch", return_value=("not json", 200)):
+            with self.assertRaisesRegex(ValueError, "invalid JSON"):
+                checker._lookup_whois("8.8.8.8")
+
+
+class IPQSTests(unittest.TestCase):
+    def test_payload_maps_recent_abuse_and_proxy_tags(self):
+        fields = checker._parse_ipqs_payload({
+            "success": True,
+            "recent_abuse": True,
+            "proxy": True,
+            "vpn": False,
+            "tor": False,
+            "hosting": False,
+            "fraud_score": 91,
+            "ISP": "Example ISP",
+            "country_code": "US",
+        })
+        self.assertIs(fields["recent_abuse"], True)
+        self.assertIs(fields["proxy"], True)
+        self.assertIs(fields["detected"], True)
+        self.assertEqual(fields["fraud_score"], 91)
+        self.assertEqual(fields["isp"], "Example ISP")
+        self.assertEqual(fields["label"], "Recent abuse (91)")
+
+    def test_payload_error_is_reported(self):
+        with self.assertRaisesRegex(ValueError, "Invalid key"):
+            checker._parse_ipqs_payload({"success": False, "message": "Invalid key"})
+
+    def test_key_required_and_redacted(self):
+        with patch.dict("os.environ", {"IPQS_API_KEY": ""}, clear=False):
+            with self.assertRaisesRegex(ValueError, "IPQS_API_KEY not configured"):
+                checker._lookup_ipqs("8.8.8.8")
+
+        key = "very-secret-key"
+        with patch.dict("os.environ", {"IPQS_API_KEY": key}, clear=False):
+            with patch.object(
+                checker, "_fetch",
+                side_effect=ValueError(f"curl failed for https://ipqualityscore.com/api/json/ip/{key}/8.8.8.8"),
+            ):
+                with self.assertRaises(ValueError) as ctx:
+                    checker._lookup_ipqs("8.8.8.8")
+        self.assertNotIn(key, str(ctx.exception))
+
+    def test_lookup_uses_key_path_and_parses_json(self):
+        key = "test-key"
+        captured = {}
+
+        def fake_fetch(url, **kwargs):
+            captured["url"] = url
+            captured.update(kwargs)
+            return json.dumps({
+                "success": True,
+                "recent_abuse": False,
+                "proxy": False,
+                "vpn": False,
+                "tor": False,
+                "hosting": False,
+                "fraud_score": 10,
+            }), 200
+
+        with patch.dict("os.environ", {"IPQS_API_KEY": key}, clear=False), \
+                patch.object(checker, "_fetch", side_effect=fake_fetch):
+            fields = checker._lookup_ipqs("8.8.8.8")
+        self.assertIn(f"/{key}/8.8.8.8", captured["url"])
+        self.assertIn("strictness=1", captured["url"])
+        self.assertIs(captured["allow_http_error"], True)
+        self.assertIs(fields["recent_abuse"], False)
+
+
+class NetworkAndRedFlagTests(unittest.TestCase):
+    def _bell_data(self):
+        ipinfo = {
+            "country_code": "CA",
+            "as_type": "isp",
+            "privacy": {"vpn": False, "proxy": False, "tor": False,
+                        "relay": False, "hosting": False},
+            "anonymization": {"residential_proxy": False},
+        }
+        ip2proxy = {
+            "country_code": "CA", "proxy_type": "RES",
+            "proxy_type_label": "Residential Proxy", "fraud_score": 40,
+            "detected": True, "label": "Residential Proxy (40)",
+            "usage_type": "(ISP) Fixed Line ISP", "isp": "Bell Canada",
+        }
+        scam = {
+            "score": 5, "risk": "Low", "country_code": "CA", "isp": "Bell Canada",
+            "connection_type": "fttx", "residential_proxy": True,
+            "last_proxy_provider": "Databay residential", "residential_score": 81,
+            "datacenter": False, "residential_datacenter": False,
+            "external_blacklists": {"Spamhaus": False, "Firehol": False},
+            "proxy_analysis": {"Server": False, "Tor Exit Node": False},
+        }
+        iplogs = {
+            "detected": False, "is_hosting": False,
+            "ip_info": {"country_code": "CA", "type": "ISP", "org": "Bell Canada"},
+        }
+        whois = {
+            "registrant": "Sympatico HSE", "name": "HSE-DYNAMIC",
+            "country_code": None, "network_type": "ISP / Broadband",
+        }
+        return ipinfo, scam, ip2proxy, iplogs, whois
+
+    def test_isp_network_with_residential_proxy_flag(self):
+        ipinfo, scam, ip2proxy, iplogs, whois = self._bell_data()
+        network = checker._network_verification(
+            whois, ipinfo, scam, ip2proxy, iplogs, {}
+        )
+        self.assertEqual(network["network_class"], "ISP / Broadband")
+        self.assertIs(network["looks_like_isp"], True)
+        self.assertIs(network["country_match"], True)
+        self.assertIs(network["residential_proxy"], True)
+        self.assertIs(network["disguised_datacenter"], False)
+        flags = checker._build_red_flags(
+            ipinfo, scam, ip2proxy, iplogs, {}, {}, whois, network
+        )
+        labels = [flag["label"] for flag in flags]
+        self.assertIn("Residential Proxy (40)", labels)
+        self.assertIn("Residential proxy (Databay residential, score 81)", labels)
+        self.assertNotIn("Country mismatch", " ".join(labels))
+
+    def test_hosting_network_and_country_mismatch(self):
+        ipinfo = {
+            "country_code": "US", "as_type": "hosting",
+            "privacy": {"hosting": True},
+            "anonymization": {"residential_proxy": False},
+        }
+        ip2proxy = {
+            "country_code": "US", "proxy_type": "DCH",
+            "proxy_type_label": "Data Center", "fraud_score": 0,
+            "detected": True, "label": "Data Center (0)",
+            "usage_type": "(DCH) Data Center/Web Hosting/Transit",
+        }
+        scam = {
+            "score": 0, "risk": "Low", "country_code": "US",
+            "datacenter": True, "residential_datacenter": False,
+            "external_blacklists": {}, "proxy_analysis": {},
+        }
+        iplogs = {
+            "detected": False, "is_hosting": True,
+            "ip_info": {"country_code": "US", "type": "datacenter"},
+        }
+        whois = {
+            "registrant": "Some Hosting LLC", "name": "HOST-NET",
+            "country_code": "SE", "network_type": "Hosting / Data Center",
+        }
+        network = checker._network_verification(
+            whois, ipinfo, scam, ip2proxy, iplogs, {}
+        )
+        self.assertEqual(network["network_class"], "Hosting / Data Center")
+        self.assertIs(network["looks_like_isp"], False)
+        self.assertIs(network["country_match"], False)
+        flags = checker._build_red_flags(
+            ipinfo, scam, ip2proxy, iplogs, {}, {}, whois, network
+        )
+        keys = [flag["key"] for flag in flags]
+        self.assertIn("whois_hosting", keys)
+        self.assertIn("country_mismatch", keys)
+
+    def test_hosting_and_residential_conflict_is_flagged(self):
+        ipinfo = {
+            "country_code": "US", "as_type": "hosting",
+            "privacy": {"hosting": True},
+            "anonymization": {"residential_proxy": False},
+        }
+        scam = {
+            "score": 0, "risk": "Low", "country_code": "US",
+            "residential_proxy": True, "residential_score": 90,
+            "external_blacklists": {}, "proxy_analysis": {},
+        }
+        ip2proxy = {"country_code": "US"}
+        iplogs = {"ip_info": {"country_code": "US"}}
+        whois = {
+            "registrant": "Cloud Hosting Inc", "name": "CLOUD-NET",
+            "country_code": "US", "network_type": "Hosting / Data Center",
+        }
+        network = checker._network_verification(
+            whois, ipinfo, scam, ip2proxy, iplogs, {}
+        )
+        self.assertIs(network["disguised_datacenter"], True)
+        flags = checker._build_red_flags(
+            ipinfo, scam, ip2proxy, iplogs, {}, {}, whois, network
+        )
+        self.assertIn("network_conflict", [flag["key"] for flag in flags])
+
+    def test_ipqs_recent_abuse_becomes_a_red_flag(self):
+        network = {"country_match": None, "country_codes": {}, "disguised_datacenter": False}
+        flags = checker._build_red_flags(
+            {}, {}, {}, {}, {}, {
+                "recent_abuse": True, "fraud_score": 91,
+            }, {}, network,
+        )
+        keys = [flag["key"] for flag in flags]
+        self.assertIn("ipqs_recent_abuse", keys)
+        self.assertIn("ipqs_fraud", keys)
+
+
 class UsageAndSummaryTests(unittest.TestCase):
     def test_usage_fallback_priority(self):
         iplogs = {"proxy_type": "residential", "is_vpn": True}
@@ -315,11 +674,24 @@ class UsageAndSummaryTests(unittest.TestCase):
                         "country": "United States", "country_code": "US",
                         "city": "Mountain View"},
         }
+        whois = {
+            "name": "TEST-NET", "handle": "NET-TEST", "type": "ASSIGNMENT",
+            "registrant": "Test ISP", "organization": "Test ISP",
+            "registrants": ["Test ISP"], "country_code": "US",
+            "range": "8.8.8.0 - 8.8.8.255", "cidr": "8.8.8.0/24",
+            "registered": "2020-10-22T15:03:25-04:00",
+            "last_changed": "2025-12-02T16:07:40-05:00",
+            "network_type": "ISP / Broadband",
+            "abuse_email": "abuse@example.net",
+            "abuse_emails": ["abuse@example.net"],
+        }
         with patch.object(checker, "_lookup_ipinfo", return_value=ipinfo), \
                 patch.object(checker, "_lookup_scamalytics", return_value={"score": 12, "risk": "Low"}), \
                 patch.object(checker, "_lookup_ip2proxy", return_value=ip2proxy), \
                 patch.object(checker, "_lookup_iplogs", return_value=iplogs), \
-                patch.object(checker, "_lookup_whoer_ip", return_value={"proxy": False}):
+                patch.object(checker, "_lookup_whoer_ip", return_value={"proxy": False}), \
+                patch.object(checker, "_lookup_whois", return_value=whois), \
+                patch.object(checker, "_lookup_ipqs", side_effect=ValueError("IPQS_API_KEY not configured")):
             result = checker.check_proxy("8.8.8.8")
         summary = result["summary"]
         providers = summary["providers"]
@@ -339,7 +711,20 @@ class UsageAndSummaryTests(unittest.TestCase):
         self.assertIn("IPLOGS", summary["factors"]["proxy"])
         self.assertIs(summary["ip2proxy"]["detected"], True)
         self.assertEqual(summary["ip2proxy"]["label"], "Residential Proxy (40)")
+        self.assertEqual(providers["WHOIS"]["status"], "ok")
+        self.assertEqual(providers["WHOIS"]["registrant"], "Test ISP")
+        self.assertEqual(summary["whois"]["registrant"], "Test ISP")
+        self.assertEqual(summary["network"]["network_class"], "ISP / Broadband")
+        self.assertIs(summary["network"]["country_match"], True)
+        self.assertEqual(providers["IPQS"]["status"], "unavailable")
+        self.assertIn("IPQS_API_KEY not configured", providers["IPQS"]["error"])
+        self.assertIn("IPQS_API_KEY not configured", summary["red_flags_note"])
+        self.assertIn(
+            "ip2proxy_detected",
+            [flag["key"] for flag in summary["red_flags"]],
+        )
         self.assertIn("IP2Proxy", summary["sources"])
+        self.assertIn("RDAP/WHOIS", summary["sources"])
         self.assertNotIn("VPNAPI", summary["sources"])
         self.assertNotIn("ip2location", summary)
         self.assertNotIn("vpnapi", summary)
@@ -355,6 +740,10 @@ class TemplateTests(unittest.TestCase):
         self.assertIn("IP2Proxy", html)
         self.assertIn("<th title=\"iplogs.com", html)
         self.assertIn("IPLogs", html)
+        self.assertIn("WHOIS", html)
+        self.assertIn("Red Flags", html)
+        self.assertIn("rdap.org", html)
+        self.assertIn("IPQS", html)
         self.assertNotIn("VPNAPI", html)
         self.assertNotIn("vpnapi", html)
         self.assertNotIn("IP2Location", html)

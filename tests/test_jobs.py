@@ -136,7 +136,9 @@ class TimeoutTests(unittest.TestCase):
                 patch.object(checker, "_lookup_scamalytics", return_value={"score": 12}), \
                 patch.object(checker, "_lookup_ip2proxy", return_value={"proxy_type": "RES", "proxy_type_label": "Residential Proxy", "fraud_score": 40, "detected": True, "label": "Residential Proxy (40)"}), \
                 patch.object(checker, "_lookup_iplogs", return_value={"verdict": "clean", "score": 0.1, "score_100": 10, "detected": False, "label": "Clean (10)", "is_hosting": True}), \
-                patch.object(checker, "_lookup_whoer_ip", return_value={"proxy": False}):
+                patch.object(checker, "_lookup_whoer_ip", return_value={"proxy": False}), \
+                patch.object(checker, "_lookup_whois", return_value={"registrant": "Test ISP", "network_type": "ISP / Broadband"}), \
+                patch.object(checker, "_lookup_ipqs", side_effect=ValueError("IPQS_API_KEY not configured")):
             try:
                 started = time.monotonic()
                 result = checker.check_proxy("8.8.8.8")

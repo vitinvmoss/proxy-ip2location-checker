@@ -10,3 +10,5 @@ services:
         sync: false
       - key: FLASK_SECRET_KEY
         sync: false
+      - key: IPQS_API_KEY
+        sync: false
