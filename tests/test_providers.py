@@ -329,6 +329,53 @@ class ScamalyticsTests(unittest.TestCase):
             checker._parse_scamalytics_html("<html>blocked</html>")
 
 
+WHOER_TO_HTML = """
+<table>
+<tr><td><strong>VPN</strong></td><td>No - PPPoE (MTU 1492)</td></tr>
+<tr><td><abbr title="Blackhole list entry at spamhaus.org"><strong>Black listed</strong></abbr></td><td><span class='alarm'><a ref="nofollow" id="blacklist" target="_blank" href="https://www.spamhaus.org/query/ip/102.88.168.188">Yes</a></span> (<abbr>unauthenticated SMTP / Illegal exploits</abbr>)</td></tr>
+</table>
+"""
+
+WHOER_TO_CLEAN_HTML = """
+<table>
+<tr><td><strong>VPN</strong></td><td>No - PPPoE (MTU 1492)</td></tr>
+<tr><td><abbr title="Blackhole list entry at spamhaus.org"><strong>Blacklisted</strong></abbr></td><td>No</td></tr>
+</table>
+"""
+
+
+class WhoerToTests(unittest.TestCase):
+    def test_parses_blacklist_yes_and_reasons(self):
+        captured = {}
+
+        def fake_curl(*args, **kwargs):
+            captured["args"] = args
+            captured["kwargs"] = kwargs
+            return WHOER_TO_HTML, None
+
+        with patch.object(checker, "_curl_through_proxy", side_effect=fake_curl):
+            live = checker._whoer_live("http://proxy.example:8080")
+        self.assertIs(live["detected"], False)
+        self.assertEqual(live["mtu"], 1492)
+        self.assertEqual(live["detail"], "No - PPPoE (MTU 1492)")
+        self.assertIs(live["blacklisted"], True)
+        self.assertEqual(
+            live["blacklist_reasons"],
+            ["unauthenticated SMTP / Illegal exploits"],
+        )
+        self.assertIn("unauthenticated SMTP", live["blacklist_detail"])
+        self.assertIn("https://whoer.to/", captured["args"])
+
+    def test_parses_clean_blacklist(self):
+        with patch.object(
+            checker, "_curl_through_proxy", return_value=(WHOER_TO_CLEAN_HTML, None)
+        ):
+            live = checker._whoer_live("http://proxy.example:8080")
+        self.assertIs(live["blacklisted"], False)
+        self.assertEqual(live["blacklist_reasons"], [])
+        self.assertEqual(live["blacklist_detail"], "No")
+
+
 class IPQSTests(unittest.TestCase):
     def test_payload_maps_recent_abuse_and_proxy_tags(self):
         fields = checker._parse_ipqs_payload({
@@ -543,6 +590,210 @@ class NetworkAndRedFlagTests(unittest.TestCase):
         self.assertNotIn("vpn_proxy", [flag["key"] for flag in flags])
 
 
+class PrimaryVerdictTests(unittest.TestCase):
+    def _clean_inputs(self):
+        return {
+            "ipinfo": {
+                "privacy": {
+                    "vpn": False, "proxy": False, "tor": False,
+                    "relay": False, "hosting": False,
+                },
+                "anonymization": {"residential_proxy": False},
+            },
+            "scam": {"score": 14, "risk": "Low"},
+            "ip2proxy": {"detected": False, "label": "No"},
+            "whoer": {"proxy": False, "risk_score": 0},
+            "live": {
+                "detected": False,
+                "detail": "No - PPPoE (MTU 1492)",
+                "blacklisted": False,
+                "blacklist_reasons": [],
+            },
+        }
+
+    def _verdict(self, data):
+        return checker._build_primary_verdict(
+            data["ipinfo"], data["scam"], data["ip2proxy"],
+            data["whoer"], data["live"],
+        )
+
+    def test_clean_requires_all_six_core_checks(self):
+        verdict = self._verdict(self._clean_inputs())
+        self.assertEqual(verdict["status"], "clean")
+        self.assertEqual(verdict["label"], "Clean")
+        self.assertEqual(verdict["passed"], 6)
+        self.assertEqual(verdict["failed"], 0)
+        self.assertEqual(verdict["unknown"], 0)
+        self.assertEqual(
+            [check["key"] for check in verdict["checks"]],
+            [
+                "ipinfo", "ip2proxy", "scamalytics", "whoer_proxy",
+                "whoer_to_vpn", "whoer_to_blacklist",
+            ],
+        )
+
+    def test_scamalytics_cutoff_is_below_15(self):
+        data = self._clean_inputs()
+        data["scam"] = {"score": 14, "risk": "Low"}
+        self.assertEqual(self._verdict(data)["status"], "clean")
+        data["scam"] = {"score": 15, "risk": "Low"}
+        verdict = self._verdict(data)
+        self.assertEqual(verdict["status"], "flagged")
+        self.assertEqual(verdict["failed_checks"], ["Scamalytics <15"])
+        check = next(c for c in verdict["checks"] if c["key"] == "scamalytics")
+        self.assertIn("cutoff is 15", check["detail"])
+
+    def test_each_core_failure_flags_the_verdict(self):
+        cases = [
+            (
+                "ipinfo",
+                {
+                    "privacy": {"vpn": True, "proxy": False, "tor": False,
+                                "relay": False, "hosting": False},
+                    "anonymization": {"residential_proxy": True},
+                },
+                "IPinfo",
+                "Residential proxy",
+            ),
+            (
+                "ip2proxy",
+                {"detected": True, "label": "Residential Proxy (40)"},
+                "IP2Proxy",
+                "Residential Proxy (40)",
+            ),
+            (
+                "scam",
+                {"score": 15, "risk": "Low"},
+                "Scamalytics <15",
+                "cutoff is 15",
+            ),
+            (
+                "whoer",
+                {"proxy": True, "risk_score": 96},
+                "Whoer Proxy",
+                "risk 96",
+            ),
+            (
+                "live",
+                {
+                    "detected": True,
+                    "detail": "Yes - OpenVPN (MTU 1400)",
+                    "blacklisted": False,
+                    "blacklist_reasons": [],
+                },
+                "Whoer.to VPN",
+                "OpenVPN",
+            ),
+            (
+                "live",
+                {
+                    "detected": False,
+                    "detail": "No - PPPoE (MTU 1492)",
+                    "blacklisted": True,
+                    "blacklist_reasons": ["unauthenticated SMTP / Illegal exploits"],
+                },
+                "Whoer.to blacklist",
+                "unauthenticated SMTP",
+            ),
+        ]
+        for key, value, failed_label, expected in cases:
+            with self.subTest(failed_label):
+                data = self._clean_inputs()
+                data[key] = value
+                verdict = self._verdict(data)
+                self.assertEqual(verdict["status"], "flagged")
+                self.assertEqual(verdict["failed_checks"], [failed_label])
+                check = next(
+                    c for c in verdict["checks"] if c["label"] == failed_label
+                )
+                self.assertIn(expected, check["detail"])
+
+    def test_missing_core_check_makes_verdict_incomplete(self):
+        data = self._clean_inputs()
+        data["live"] = None
+        verdict = self._verdict(data)
+        self.assertEqual(verdict["status"], "incomplete")
+        self.assertEqual(verdict["label"], "Incomplete")
+        self.assertEqual(verdict["failed"], 0)
+        self.assertEqual(verdict["passed"], 4)
+        self.assertEqual(
+            verdict["unknown_checks"],
+            ["Whoer.to VPN", "Whoer.to blacklist"],
+        )
+
+    def test_primary_clean_ignores_secondary_red_flags(self):
+        data = self._clean_inputs()
+        verdict = self._verdict(data)
+        network = {
+            "country_match": None, "country_codes": {},
+            "disguised_datacenter": False,
+        }
+        iplogs = {
+            "detected": True, "is_proxy": True, "is_hosting": True,
+            "ip_info": {"country_code": "US", "type": "datacenter"},
+        }
+        flags = checker._build_red_flags(
+            data["ipinfo"], data["scam"], data["ip2proxy"], iplogs,
+            data["whoer"], {}, network, data["live"],
+        )
+        self.assertEqual(verdict["status"], "clean")
+        self.assertEqual(
+            [flag["key"] for flag in flags], ["vpn_proxy", "hosting"]
+        )
+
+    def test_whoer_to_blacklist_joins_blacklist_red_flag(self):
+        data = self._clean_inputs()
+        data["scam"] = {
+            "score": 5, "risk": "Low",
+            "external_blacklists": {"Spamhaus": True},
+            "is_blacklisted_external": True,
+        }
+        data["live"] = {
+            "detected": False,
+            "detail": "No - PPPoE (MTU 1492)",
+            "blacklisted": True,
+            "blacklist_reasons": ["unauthenticated SMTP / Illegal exploits"],
+        }
+        network = {
+            "country_match": None, "country_codes": {},
+            "disguised_datacenter": False,
+        }
+        flags = checker._build_red_flags(
+            data["ipinfo"], data["scam"], data["ip2proxy"], {},
+            data["whoer"], {}, network, data["live"],
+        )
+        self.assertEqual([flag["key"] for flag in flags], ["blacklist"])
+        self.assertEqual(flags[0]["source"], "SCAMALYTICS + WHOER.TO")
+        self.assertIn("Scamalytics: Spamhaus", flags[0]["label"])
+        self.assertIn(
+            "Whoer.to: blacklisted (unauthenticated SMTP / Illegal exploits)",
+            flags[0]["label"],
+        )
+
+    def test_whoer_to_vpn_joins_vpn_proxy_red_flag(self):
+        data = self._clean_inputs()
+        data["live"] = {
+            "detected": True,
+            "detail": "Yes - OpenVPN (MTU 1400)",
+            "blacklisted": False,
+            "blacklist_reasons": [],
+        }
+        network = {
+            "country_match": None, "country_codes": {},
+            "disguised_datacenter": False,
+        }
+        flags = checker._build_red_flags(
+            data["ipinfo"], data["scam"], data["ip2proxy"], {},
+            data["whoer"], {}, network, data["live"],
+        )
+        self.assertEqual([flag["key"] for flag in flags], ["vpn_proxy"])
+        self.assertEqual(flags[0]["source"], "WHOER.TO")
+        self.assertIn(
+            "Whoer.to: VPN/tunnel detected (Yes - OpenVPN (MTU 1400))",
+            flags[0]["label"],
+        )
+
+
 class UsageAndSummaryTests(unittest.TestCase):
     def test_usage_fallback_priority(self):
         iplogs = {"proxy_type": "residential", "is_vpn": True}
@@ -644,6 +895,10 @@ class UsageAndSummaryTests(unittest.TestCase):
             "IPQS: IPQS_API_KEY not configured",
             summary["coverage_notes"],
         )
+        self.assertIn(
+            "Whoer.to: not checked (bare IP has no proxy route)",
+            summary["coverage_notes"],
+        )
         self.assertNotIn("red_flags_note", summary)
         red_flag_keys = [flag["key"] for flag in summary["red_flags"]]
         self.assertIn("residential_proxy", red_flag_keys)
@@ -654,6 +909,137 @@ class UsageAndSummaryTests(unittest.TestCase):
         self.assertNotIn("VPNAPI", summary["sources"])
         self.assertNotIn("ip2location", summary)
         self.assertNotIn("vpnapi", summary)
+
+    def _clean_provider_patches(self):
+        ipinfo = {
+            "country_code": "US",
+            "privacy": {"vpn": False, "proxy": False, "tor": False,
+                        "relay": False, "hosting": False},
+            "anonymization": {"residential_proxy": False},
+        }
+        scam = {
+            "score": 5, "risk": "Low", "country_code": "US",
+            "external_blacklists": {"Spamhaus": False},
+            "proxy_analysis": {},
+        }
+        ip2proxy = {
+            "country_code": "US", "detected": False, "label": "No",
+            "proxy_type": "NO", "fraud_score": 0,
+        }
+        return ipinfo, scam, ip2proxy
+
+    def test_summary_primary_verdict_and_whoer_to_blacklist(self):
+        ipinfo, scam, ip2proxy = self._clean_provider_patches()
+        iplogs = {
+            "detected": False,
+            "ip_info": {"country_code": "US", "type": "ISP"},
+        }
+        live = {
+            "detected": False,
+            "mtu": 1492,
+            "detail": "No - PPPoE (MTU 1492)",
+            "blacklisted": True,
+            "blacklist_reasons": ["unauthenticated SMTP / Illegal exploits"],
+            "blacklist_detail": "Yes (unauthenticated SMTP / Illegal exploits)",
+        }
+        with patch.object(checker, "_lookup_ipinfo", return_value=ipinfo), \
+                patch.object(checker, "_lookup_scamalytics", return_value=scam), \
+                patch.object(checker, "_lookup_ip2proxy", return_value=ip2proxy), \
+                patch.object(checker, "_lookup_iplogs", return_value=iplogs), \
+                patch.object(checker, "_lookup_whoer_ip",
+                             return_value={"proxy": False, "risk_score": 0}), \
+                patch.object(checker, "_lookup_ipqs",
+                             side_effect=ValueError("IPQS_API_KEY not configured")), \
+                patch.object(checker, "_whoer_live", return_value=live):
+            result = checker.check_proxy(
+                "127.0.0.1:8080:user:pass", exit_ip="8.8.8.8"
+            )
+        summary = result["summary"]
+        verdict = summary["primary_verdict"]
+        self.assertEqual(verdict["status"], "flagged")
+        self.assertEqual(verdict["failed_checks"], ["Whoer.to blacklist"])
+        self.assertEqual(summary["whoer"]["whoer_to_blacklisted"], True)
+        self.assertEqual(
+            summary["whoer"]["whoer_to_blacklist_reasons"],
+            ["unauthenticated SMTP / Illegal exploits"],
+        )
+        self.assertEqual(
+            summary["providers"]["WHOER"]["whoer_to_blacklisted"], True
+        )
+        blacklist_flags = [
+            flag for flag in summary["red_flags"] if flag["key"] == "blacklist"
+        ]
+        self.assertEqual(len(blacklist_flags), 1)
+        self.assertIn("WHOER.TO", blacklist_flags[0]["source"])
+        self.assertIn(
+            "Whoer.to: blacklisted (unauthenticated SMTP / Illegal exploits)",
+            blacklist_flags[0]["label"],
+        )
+
+    def test_summary_clean_primary_takes_precedence_over_secondary_flags(self):
+        ipinfo, scam, ip2proxy = self._clean_provider_patches()
+        iplogs = {
+            "detected": True, "is_proxy": True, "is_hosting": False,
+            "label": "Proxy (80)",
+            "ip_info": {"country_code": "US", "type": "ISP"},
+        }
+        live = {
+            "detected": False,
+            "mtu": 1492,
+            "detail": "No - PPPoE (MTU 1492)",
+            "blacklisted": False,
+            "blacklist_reasons": [],
+        }
+        with patch.object(checker, "_lookup_ipinfo", return_value=ipinfo), \
+                patch.object(checker, "_lookup_scamalytics", return_value=scam), \
+                patch.object(checker, "_lookup_ip2proxy", return_value=ip2proxy), \
+                patch.object(checker, "_lookup_iplogs", return_value=iplogs), \
+                patch.object(checker, "_lookup_whoer_ip",
+                             return_value={"proxy": False, "risk_score": 0}), \
+                patch.object(checker, "_lookup_ipqs",
+                             side_effect=ValueError("IPQS_API_KEY not configured")), \
+                patch.object(checker, "_whoer_live", return_value=live):
+            result = checker.check_proxy(
+                "127.0.0.1:8080:user:pass", exit_ip="8.8.8.8"
+            )
+        summary = result["summary"]
+        self.assertEqual(summary["primary_verdict"]["status"], "clean")
+        self.assertEqual(summary["primary_verdict"]["label"], "Clean")
+        self.assertEqual(
+            [flag["key"] for flag in summary["red_flags"]], ["vpn_proxy"]
+        )
+        self.assertEqual(summary["red_flags"][0]["source"], "IPLOGS")
+
+    def test_whoer_to_error_is_a_coverage_note_not_a_red_flag(self):
+        ipinfo, scam, ip2proxy = self._clean_provider_patches()
+        iplogs = {
+            "detected": False,
+            "ip_info": {"country_code": "US", "type": "ISP"},
+        }
+        with patch.object(checker, "_lookup_ipinfo", return_value=ipinfo), \
+                patch.object(checker, "_lookup_scamalytics", return_value=scam), \
+                patch.object(checker, "_lookup_ip2proxy", return_value=ip2proxy), \
+                patch.object(checker, "_lookup_iplogs", return_value=iplogs), \
+                patch.object(checker, "_lookup_whoer_ip",
+                             return_value={"proxy": False, "risk_score": 0}), \
+                patch.object(checker, "_lookup_ipqs",
+                             side_effect=ValueError("IPQS_API_KEY not configured")), \
+                patch.object(checker, "_whoer_live",
+                             side_effect=ValueError("whoer.to page had no VPN/MTU cell")):
+            result = checker.check_proxy(
+                "127.0.0.1:8080:user:pass", exit_ip="8.8.8.8"
+            )
+        summary = result["summary"]
+        self.assertEqual(summary["primary_verdict"]["status"], "incomplete")
+        self.assertEqual(
+            summary["primary_verdict"]["unknown_checks"],
+            ["Whoer.to VPN", "Whoer.to blacklist"],
+        )
+        self.assertIn(
+            "Whoer.to: whoer.to page had no VPN/MTU cell",
+            summary["coverage_notes"],
+        )
+        self.assertEqual(summary["red_flags"], [])
 
 
 class TemplateTests(unittest.TestCase):
@@ -671,6 +1057,10 @@ class TemplateTests(unittest.TestCase):
         self.assertNotIn("<th>ASN</th>", html)
         self.assertNotIn("<th>Organization</th>", html)
         self.assertNotIn("<th title=\"RDAP", html)
+        self.assertIn(">Verdict</th>", html)
+        self.assertIn("Primary checks (take precedence)", html)
+        self.assertIn("Whoer.to blacklist", html)
+        self.assertIn("whoer_to_blacklisted", html)
         self.assertIn("Red Flags", html)
         self.assertIn("IPQS", html)
         self.assertNotIn("VPNAPI", html)

@@ -1127,6 +1127,10 @@ _WHOER_VPN_CELL_RE = re.compile(
     r"<strong>VPN</strong></td>\s*<td[^>]*>(.*?)</td>", re.IGNORECASE | re.DOTALL
 )
 _WHOER_MTU_RE = re.compile(r"\bMTU\s+(\d{2,5})\b", re.IGNORECASE)
+_WHOER_BLACKLIST_RE = re.compile(
+    r"<strong>\s*Black\s*listed\s*</strong>.*?</td>\s*<td[^>]*>(.*?)</td>",
+    re.IGNORECASE | re.DOTALL,
+)
 
 
 def _whoer_api(path, ip):
@@ -1182,10 +1186,11 @@ def _lookup_whoer_ip(ip):
 
 
 def _whoer_live(purl):
-    """whoer.to homepage fetched THROUGH the proxy: tunnel verdict + MTU.
+    """whoer.to homepage fetched THROUGH the proxy: tunnel verdict, MTU, blacklist.
 
     whoer.to derives MTU from the TCP handshake of the requesting connection,
     so the value only exists when the request actually travels via the proxy.
+    Its "Black listed" row comes from the same page (Spamhaus-backed).
     """
     text, err = _curl_through_proxy(purl, "https://whoer.to/", timeout=WHOER_TIMEOUT)
     if not text:
@@ -1198,10 +1203,40 @@ def _whoer_live(purl):
     mtu_match = _WHOER_MTU_RE.search(cell)
     low = cell.lower()
     detected = True if low.startswith("yes") else False if low.startswith("no") else None
+
+    blacklisted = None
+    blacklist_reasons = []
+    blacklist_detail = None
+    bm = _WHOER_BLACKLIST_RE.search(text)
+    if bm:
+        raw_blacklist = bm.group(1)
+        blacklist_detail = re.sub(r"<[^>]+>", " ", raw_blacklist)
+        blacklist_detail = re.sub(r"\s+", " ", blacklist_detail).strip()
+        low_blacklist = blacklist_detail.lower()
+        if low_blacklist.startswith("yes"):
+            blacklisted = True
+        elif low_blacklist.startswith("no"):
+            blacklisted = False
+        for raw_reason in re.findall(
+            r"<abbr[^>]*>(.*?)</abbr>", raw_blacklist,
+            re.IGNORECASE | re.DOTALL,
+        ):
+            reason = re.sub(r"<[^>]+>", " ", raw_reason)
+            reason = re.sub(r"\s+", " ", reason).strip()
+            if reason and reason.lower() not in ("yes", "no"):
+                blacklist_reasons.append(reason)
+        if not blacklist_reasons:
+            pm = re.search(r"\((.*?)\)", blacklist_detail)
+            if pm and pm.group(1).strip():
+                blacklist_reasons.append(pm.group(1).strip())
+
     return {
         "detected": detected,
         "mtu": int(mtu_match.group(1)) if mtu_match else None,
         "detail": cell,
+        "blacklisted": blacklisted,
+        "blacklist_reasons": blacklist_reasons,
+        "blacklist_detail": blacklist_detail,
     }
 
 
@@ -1424,7 +1459,129 @@ def _network_verification(ipinfo, scam, ip2proxy, iplogs, whoer=None):
     }
 
 
-def _build_red_flags(ipinfo, scam, ip2proxy, iplogs, whoer, ipqs, network):
+def _build_primary_verdict(ipinfo, scam, ip2proxy, whoer, whoer_live=None):
+    """Return the core verdict that takes precedence over secondary signals.
+
+    The six core checks are IPinfo (no privacy/anonymization hit), IP2Proxy
+    (no detection), Scamalytics (score below 15), Whoer Proxy (no), Whoer.to
+    VPN/tunnel (no), and Whoer.to blacklist (no). A core failure always wins;
+    secondary providers cannot turn it into a clean result. If no core check
+    failed but one is unavailable, the result is incomplete rather than clean.
+    """
+    ipinfo = ipinfo or {}
+    scam = scam or {}
+    ip2proxy = ip2proxy or {}
+    whoer = whoer or {}
+    live = whoer_live or {}
+
+    checks = []
+
+    def add(key, label, passed, detail):
+        checks.append({
+            "key": key,
+            "label": label,
+            "passed": passed,
+            "detail": detail,
+        })
+
+    privacy = ipinfo.get("privacy")
+    anonymization = ipinfo.get("anonymization")
+    ipinfo_available = isinstance(privacy, dict) or isinstance(anonymization, dict)
+    if not ipinfo_available:
+        add("ipinfo", "IPinfo", None, "Unavailable")
+    else:
+        ipinfo_hits = [
+            label for key, label in (
+                ("vpn", "VPN"), ("proxy", "Proxy"), ("tor", "Tor"),
+                ("relay", "Relay"), ("hosting", "Hosting"),
+            ) if isinstance(privacy, dict) and privacy.get(key) is True
+        ]
+        if (
+            isinstance(anonymization, dict)
+            and anonymization.get("residential_proxy") is True
+        ):
+            ipinfo_hits.append("Residential proxy")
+        add(
+            "ipinfo", "IPinfo", not ipinfo_hits,
+            "Yes — " + ", ".join(ipinfo_hits) if ipinfo_hits else "No",
+        )
+
+    ip2proxy_detected = ip2proxy.get("detected")
+    if ip2proxy_detected is True:
+        add(
+            "ip2proxy", "IP2Proxy", False,
+            ip2proxy.get("label") or "Detected",
+        )
+    elif ip2proxy_detected is False:
+        add("ip2proxy", "IP2Proxy", True, "No")
+    else:
+        add("ip2proxy", "IP2Proxy", None, "Unavailable")
+
+    scam_score = scam.get("score")
+    if isinstance(scam_score, (int, float)) and not isinstance(scam_score, bool):
+        scam_risk = scam.get("risk")
+        detail = str(scam_score)
+        if scam_risk:
+            detail += f" ({scam_risk})"
+        if scam_score < 15:
+            add("scamalytics", "Scamalytics <15", True, detail + " — below 15")
+        else:
+            add("scamalytics", "Scamalytics <15", False, detail + " — cutoff is 15")
+    else:
+        add("scamalytics", "Scamalytics <15", None, "Unavailable")
+
+    whoer_proxy = whoer.get("proxy")
+    whoer_risk = whoer.get("risk_score")
+    risk_suffix = f" (risk {whoer_risk})" if whoer_risk is not None else ""
+    if whoer_proxy is True:
+        add("whoer_proxy", "Whoer Proxy", False, "Yes" + risk_suffix)
+    elif whoer_proxy is False:
+        add("whoer_proxy", "Whoer Proxy", True, "No" + risk_suffix)
+    else:
+        add("whoer_proxy", "Whoer Proxy", None, "Unavailable")
+
+    live_detected = live.get("detected")
+    if live_detected is True:
+        add("whoer_to_vpn", "Whoer.to VPN", False, live.get("detail") or "Yes")
+    elif live_detected is False:
+        add("whoer_to_vpn", "Whoer.to VPN", True, live.get("detail") or "No")
+    else:
+        add("whoer_to_vpn", "Whoer.to VPN", None, "Unavailable")
+
+    live_blacklisted = live.get("blacklisted")
+    if live_blacklisted is True:
+        reasons = live.get("blacklist_reasons") or []
+        detail = "Yes"
+        if reasons:
+            detail += " (" + "; ".join(reasons) + ")"
+        add("whoer_to_blacklist", "Whoer.to blacklist", False, detail)
+    elif live_blacklisted is False:
+        add("whoer_to_blacklist", "Whoer.to blacklist", True, "No")
+    else:
+        add("whoer_to_blacklist", "Whoer.to blacklist", None, "Unavailable")
+
+    failed = [check["label"] for check in checks if check["passed"] is False]
+    unknown = [check["label"] for check in checks if check["passed"] is None]
+    if failed:
+        status, label = "flagged", "Flagged"
+    elif unknown:
+        status, label = "incomplete", "Incomplete"
+    else:
+        status, label = "clean", "Clean"
+    return {
+        "status": status,
+        "label": label,
+        "passed": sum(1 for check in checks if check["passed"] is True),
+        "failed": len(failed),
+        "unknown": len(unknown),
+        "failed_checks": failed,
+        "unknown_checks": unknown,
+        "checks": checks,
+    }
+
+
+def _build_red_flags(ipinfo, scam, ip2proxy, iplogs, whoer, ipqs, network,
+                     whoer_live=None):
     """Return grouped, source-labelled red flags for the exit IP.
 
     Providers often report the same underlying fact (for example IP2Proxy,
@@ -1436,6 +1593,7 @@ def _build_red_flags(ipinfo, scam, ip2proxy, iplogs, whoer, ipqs, network):
     ip2proxy = ip2proxy or {}
     iplogs = iplogs or {}
     whoer = whoer or {}
+    whoer_live = whoer_live or {}
     ipqs = ipqs or {}
     network = network or {}
 
@@ -1469,7 +1627,10 @@ def _build_red_flags(ipinfo, scam, ip2proxy, iplogs, whoer, ipqs, network):
         "country_mismatch": "warn",
         "network_conflict": "warn",
     }
-    source_priority = ["IP2PROXY", "SCAMALYTICS", "IPinfo", "IPLOGS", "WHOER", "IPQS", "NETWORK"]
+    source_priority = [
+        "IP2PROXY", "SCAMALYTICS", "IPinfo", "IPLOGS", "WHOER", "WHOER.TO",
+        "IPQS", "NETWORK",
+    ]
     severity_rank = {"info": 0, "warn": 1, "high": 2}
 
     def add(key, source, detail, severity=None):
@@ -1555,7 +1716,7 @@ def _build_red_flags(ipinfo, scam, ip2proxy, iplogs, whoer, ipqs, network):
     if (
         isinstance(scam_score, (int, float))
         and not isinstance(scam_score, bool)
-        and scam_score >= 20
+        and scam_score >= 15
     ):
         detail = f"Scamalytics: {scam_score}"
         if scam.get("risk"):
@@ -1623,6 +1784,19 @@ def _build_red_flags(ipinfo, scam, ip2proxy, iplogs, whoer, ipqs, network):
         add("vpn_proxy", "WHOER", "Whoer: anonymous VPN")
     if whoer.get("blacklisted") is True:
         add("blacklist", "WHOER", "Whoer: blacklisted")
+
+    # Whoer.to: tunnel/VPN verdict and Spamhaus-backed blacklist row.
+    if whoer_live.get("detected") is True:
+        detail = "Whoer.to: VPN/tunnel detected"
+        if whoer_live.get("detail"):
+            detail += f" ({whoer_live['detail']})"
+        add("vpn_proxy", "WHOER.TO", detail)
+    if whoer_live.get("blacklisted") is True:
+        detail = "Whoer.to: blacklisted"
+        reasons = whoer_live.get("blacklist_reasons") or []
+        if reasons:
+            detail += " (" + "; ".join(reasons) + ")"
+        add("blacklist", "WHOER.TO", detail)
 
     # Optional IPQS: recent abuse is the primary signal; other tags join groups.
     ipqs_score = ipqs.get("fraud_score")
@@ -1901,8 +2075,11 @@ def check_proxy(proxy_line, exit_ip=None):
         "detected": ipqs_info.get("detected"),
         "error": ipqs_err,
     }
+    summary["primary_verdict"] = _build_primary_verdict(
+        ipinfo, scam, ip2proxy, whoer, live
+    )
     summary["red_flags"] = _build_red_flags(
-        ipinfo, scam, ip2proxy, iplogs, whoer, ipqs, summary["network"]
+        ipinfo, scam, ip2proxy, iplogs, whoer, ipqs, summary["network"], live
     )
     coverage_notes = []
     for label, error in (
@@ -1911,6 +2088,7 @@ def check_proxy(proxy_line, exit_ip=None):
         ("IP2Proxy", ip2proxy_err),
         ("IPLogs", iplogs_err),
         ("Whoer", whoer_err),
+        ("Whoer.to", live_err),
         ("IPinfo", ipinfo_err),
     ):
         if not error:
@@ -1919,6 +2097,8 @@ def check_proxy(proxy_line, exit_ip=None):
             coverage_notes.append("IPQS: credits exhausted (free plan limit)")
         else:
             coverage_notes.append(f"{label}: {error}")
+    if not proxy:
+        coverage_notes.append("Whoer.to: not checked (bare IP has no proxy route)")
     summary["coverage_notes"] = coverage_notes
     summary["lite_mode"] = False
     sources = "Scamalytics + IP2Proxy + IPLogs + IPinfo + Whoer"
@@ -1936,6 +2116,9 @@ def check_proxy(proxy_line, exit_ip=None):
         "vpn_detected": (live or {}).get("detected"),
         "mtu": mtu,
         "live_detail": (live or {}).get("detail"),
+        "whoer_to_blacklisted": (live or {}).get("blacklisted"),
+        "whoer_to_blacklist_reasons": (live or {}).get("blacklist_reasons") or [],
+        "whoer_to_blacklist_detail": (live or {}).get("blacklist_detail"),
     }
     summary["mtu"] = mtu
 
@@ -2034,6 +2217,9 @@ def check_proxy(proxy_line, exit_ip=None):
             vpn_detected=(live or {}).get("detected"),
             mtu=mtu,
             live_detail=(live or {}).get("detail"),
+            whoer_to_blacklisted=(live or {}).get("blacklisted"),
+            whoer_to_blacklist_reasons=(live or {}).get("blacklist_reasons") or [],
+            whoer_to_blacklist_detail=(live or {}).get("blacklist_detail"),
             error=whoer_err or live_err,
         ),
         "IPQS": _provider_entry(

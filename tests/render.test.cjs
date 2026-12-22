@@ -65,6 +65,19 @@ const torResult={
       {key:'blacklist',source:'SCAMALYTICS',
         label:'Blacklisted — Scamalytics: Firehol',severity:'high'},
     ],
+    primary_verdict:{
+      status:'flagged',label:'Flagged',passed:0,failed:4,unknown:2,
+      failed_checks:['IPinfo','IP2Proxy','Scamalytics <15','Whoer Proxy'],
+      unknown_checks:['Whoer.to VPN','Whoer.to blacklist'],
+      checks:[
+        {key:'ipinfo',label:'IPinfo',passed:false,detail:'Yes — VPN, Proxy, Tor'},
+        {key:'ip2proxy',label:'IP2Proxy',passed:false,detail:'Tor (100)'},
+        {key:'scamalytics',label:'Scamalytics <15',passed:false,detail:'33 (Medium) — cutoff is 15'},
+        {key:'whoer_proxy',label:'Whoer Proxy',passed:false,detail:'Yes'},
+        {key:'whoer_to_vpn',label:'Whoer.to VPN',passed:null,detail:'Unavailable'},
+        {key:'whoer_to_blacklist',label:'Whoer.to blacklist',passed:null,detail:'Unavailable'},
+      ],
+    },
     coverage_notes:['IPQS: IPQS_API_KEY not configured'],
     sources:'Scamalytics + IP2Proxy + IPLogs + IPinfo + Whoer (direct lookups, no relay)',
   },
@@ -72,7 +85,9 @@ const torResult={
 
 test('table and details show IP2Proxy and IPLogs alongside existing providers',()=>{
   const {rows,details}=render(torResult);
-  assert.equal((rows.match(/<td/g)||[]).length,16);
+  assert.equal((rows.match(/<td/g)||[]).length,17);
+  assert.match(rows,/Flagged/);
+  assert.match(rows,/4 core failed/);
   assert.match(rows,/Tor \(100\)/);
   assert.match(rows,/<td class="copy" onclick='cp\("171\.25\.193\.25"\)' title="Click to copy full proxy">Tor \(100\)/);
   assert.match(rows,/ip2proxy\.com/);
@@ -93,7 +108,12 @@ test('table and details show IP2Proxy and IPLogs alongside existing providers',(
   assert.match(details,/Scamalytics neighborhood/);
   assert.match(details,/External blacklists/);
   assert.match(details,/Firehol/);
+  assert.match(details,/Primary verdict/);
+  assert.match(details,/Primary checks \(take precedence\)/);
+  assert.match(details,/IPinfo<\/b>: <span class="bad">Fail<\/span>/);
+  assert.match(details,/Whoer\.to VPN<\/b>: <span class="warn">Unknown<\/span>/);
   assert.match(details,/Grouped warnings from available providers/);
+  assert.match(details,/The primary checks above take precedence for the verdict\./);
   assert.match(details,/Tor — IP2Proxy: Tor \(100\)/);
   assert.match(details,/Coverage notes/);
   assert.match(details,/IPQS: IPQS_API_KEY not configured/);
@@ -164,7 +184,7 @@ test('red-flag labels and coverage notes are escaped in table title and details'
     },
   };
   const {rows,details}=render(result);
-  assert.equal((rows.match(/<td/g)||[]).length,16);
+  assert.equal((rows.match(/<td/g)||[]).length,17);
   assert.match(rows,/1 found/);
   assert.match(rows,/partial/);
   assert.match(rows,/title="&lt;img src=x onerror=alert\(1\)&gt;/);
@@ -177,4 +197,87 @@ test('red-flag labels and coverage notes are escaped in table title and details'
   assert.match(details,/&lt;img src=x onerror=alert\(1\)&gt;/);
   assert.match(details,/&lt;svg onload=alert\(1\)&gt;/);
   assert.match(details,/&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+});
+
+test('primary clean verdict takes precedence over secondary red flags',()=>{
+  const result={
+    proxy:'1.2.3.4:8080:user:pass',status:'online',
+    summary:{
+      ip:'1.2.3.4',ip_type:'ISP',
+      providers:{
+        WHOER:{status:'ok',proxy:false,risk_score:0,vpn_detected:false,
+          whoer_to_blacklisted:false,whoer_to_blacklist_reasons:[]},
+      },
+      red_flags:[
+        {key:'vpn_proxy',source:'IPLOGS',
+          label:'VPN / proxy — IPLogs: Proxy',severity:'high'},
+      ],
+      primary_verdict:{
+        status:'clean',label:'Clean',passed:6,failed:0,unknown:0,checks:[
+          {key:'ipinfo',label:'IPinfo',passed:true,detail:'No'},
+          {key:'ip2proxy',label:'IP2Proxy',passed:true,detail:'No'},
+          {key:'scamalytics',label:'Scamalytics <15',passed:true,
+            detail:'5 (Low) — below 15'},
+          {key:'whoer_proxy',label:'Whoer Proxy',passed:true,
+            detail:'No (risk 0)'},
+          {key:'whoer_to_vpn',label:'Whoer.to VPN',passed:true,
+            detail:'No - PPPoE (MTU 1492)'},
+          {key:'whoer_to_blacklist',label:'Whoer.to blacklist',passed:true,
+            detail:'No'},
+        ],
+      },
+    },
+  };
+  const {rows,details}=render(result);
+  assert.equal((rows.match(/<td/g)||[]).length,17);
+  assert.match(rows,/>Clean<span class="src">1 secondary flag<\/span>/);
+  assert.match(details,/1 secondary flag\(s\)/);
+  assert.match(details,/IPinfo<\/b>: <span class="ok">Pass<\/span>/);
+  assert.match(details,/Whoer\.to blacklist<\/b>: <span class="ok">Pass<\/span>/);
+  assert.match(details,/IPLogs: Proxy/);
+});
+
+test('whoer.to blacklist appears in table, details, primary checks and red flags',()=>{
+  const result={
+    proxy:'1.2.3.4:8080:user:pass',status:'online',
+    summary:{
+      ip:'1.2.3.4',
+      providers:{
+        WHOER:{status:'ok',proxy:false,risk_score:0,vpn_detected:false,
+          whoer_to_blacklisted:true,
+          whoer_to_blacklist_reasons:['unauthenticated SMTP / Illegal exploits']},
+      },
+      red_flags:[
+        {key:'blacklist',source:'WHOER.TO',
+          label:'Blacklisted — Whoer.to: blacklisted (unauthenticated SMTP / Illegal exploits)',
+          severity:'high'},
+      ],
+      primary_verdict:{
+        status:'flagged',label:'Flagged',passed:5,failed:1,unknown:0,
+        failed_checks:['Whoer.to blacklist'],
+        checks:[
+          {key:'ipinfo',label:'IPinfo',passed:true,detail:'No'},
+          {key:'ip2proxy',label:'IP2Proxy',passed:true,detail:'No'},
+          {key:'scamalytics',label:'Scamalytics <15',passed:true,
+            detail:'5 (Low) — below 15'},
+          {key:'whoer_proxy',label:'Whoer Proxy',passed:true,
+            detail:'No (risk 0)'},
+          {key:'whoer_to_vpn',label:'Whoer.to VPN',passed:true,
+            detail:'No - PPPoE (MTU 1492)'},
+          {key:'whoer_to_blacklist',label:'Whoer.to blacklist',passed:false,
+            detail:'Yes (unauthenticated SMTP / Illegal exploits)'},
+        ],
+      },
+    },
+  };
+  const {rows,details}=render(result);
+  assert.equal((rows.match(/<td/g)||[]).length,17);
+  assert.match(rows,/Flagged/);
+  assert.match(rows,/1 core failed/);
+  assert.match(rows,/title="Whoer\.to blacklist: Yes — unauthenticated SMTP \/ Illegal exploits"/);
+  assert.match(rows,/blacklisted/);
+  assert.match(details,/Whoer\.to blacklist/);
+  assert.match(details,/unauthenticated SMTP \/ Illegal exploits/);
+  assert.match(details,/Whoer\.to blacklist<\/b>: <span class="bad">Fail<\/span> — Yes \(unauthenticated SMTP \/ Illegal exploits\)/);
+  assert.match(details,/Blacklisted — Whoer\.to: blacklisted \(unauthenticated SMTP \/ Illegal exploits\)/);
 });
