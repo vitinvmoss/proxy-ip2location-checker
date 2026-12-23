@@ -90,6 +90,44 @@ def healthz():
                     "headers": headers,
                     "body": (body or "")[:1200],
                 }), 200
+            if mode == "flow":
+                page_url = request.args.get(
+                    "__page", "https://www.ipqualityscore.com/free-ip-lookup-proxy-vpn-test"
+                )
+                page_body, page_status, page_headers = _checker._fetch(
+                    page_url,
+                    headers={"Accept": "text/html,application/xhtml+xml"},
+                    allow_http_error=True,
+                    user_agent=_checker.UA,
+                    return_headers=True,
+                )
+                cookie = (page_headers or {}).get("set-cookie", "").split(";", 1)[0]
+                post_body, post_status, post_headers = _checker._fetch(
+                    f"{_checker.IPQS_WEB_URL}/{probe_ip}",
+                    headers={
+                        "Accept": "application/json",
+                        "Content-Type": "application/json",
+                        "Origin": "https://www.ipqualityscore.com",
+                        "Referer": page_url,
+                        **({"Cookie": cookie} if cookie else {}),
+                    },
+                    allow_http_error=True,
+                    method="POST",
+                    data='{"request_id": null}',
+                    user_agent=_checker.UA,
+                    return_headers=True,
+                )
+                return jsonify({
+                    "ok": True,
+                    "mode": mode,
+                    "page_status": page_status,
+                    "page_title": (page_body or "")[:300],
+                    "page_set_cookie": (page_headers or {}).get("set-cookie"),
+                    "cookie_used": cookie,
+                    "post_status": post_status,
+                    "post_headers": post_headers,
+                    "post_body": (post_body or "")[:1200],
+                }), 200
             if mode == "web":
                 fields = _checker._lookup_ipqs_web(probe_ip)
             else:
