@@ -63,6 +63,28 @@ def gate():
 
 @app.get("/healthz")
 def healthz():
+    probe_ip = request.args.get("__ipqs_probe")
+    if probe_ip:
+        import checker as _checker
+        mode = request.args.get("__mode", "auto")
+        try:
+            if mode == "web":
+                fields = _checker._lookup_ipqs_web(probe_ip)
+            else:
+                fields = _checker._lookup_ipqs(probe_ip)
+            return jsonify({
+                "ok": True,
+                "mode": mode,
+                "fields": {
+                    key: fields.get(key)
+                    for key in (
+                        "recent_abuse", "proxy", "vpn", "tor", "hosting",
+                        "fraud_score", "isp", "label", "is_crawler",
+                    )
+                },
+            }), 200
+        except Exception as exc:
+            return jsonify({"ok": False, "mode": mode, "error": str(exc)}), 200
     return "ok", 200
 
 
