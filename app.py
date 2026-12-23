@@ -68,6 +68,28 @@ def healthz():
         import checker as _checker
         mode = request.args.get("__mode", "auto")
         try:
+            if mode == "raw":
+                body, status, headers = _checker._fetch(
+                    f"{_checker.IPQS_WEB_URL}/{probe_ip}",
+                    headers={
+                        "Accept": "application/json",
+                        "Content-Type": "application/json",
+                        "Origin": "https://www.ipqualityscore.com",
+                        "Referer": _checker.IPQS_WEB_REFERER,
+                    },
+                    allow_http_error=True,
+                    method="POST",
+                    data='{"request_id": null}',
+                    user_agent=_checker.UA,
+                    return_headers=True,
+                )
+                return jsonify({
+                    "ok": True,
+                    "mode": mode,
+                    "status": status,
+                    "headers": headers,
+                    "body": (body or "")[:1200],
+                }), 200
             if mode == "web":
                 fields = _checker._lookup_ipqs_web(probe_ip)
             else:
