@@ -152,6 +152,60 @@ def healthz():
                     "retry_headers": retry_headers,
                     "retry_body": (retry_body or "")[:1200],
                 }), 200
+            if mode == "variants":
+                page_url = "https://www.ipqualityscore.com/free-ip-lookup-proxy-vpn-test"
+                page_body, page_status, page_headers = _checker._fetch(
+                    page_url,
+                    headers={"Accept": "text/html,application/xhtml+xml"},
+                    allow_http_error=True,
+                    user_agent=_checker.UA,
+                    return_headers=True,
+                )
+                consent = (page_headers or {}).get("set-cookie", "").split(";", 1)[0]
+                url = f"{_checker.IPQS_WEB_URL}/{probe_ip}"
+                results = []
+
+                def do_post(label, cookie, body, content_type="application/json"):
+                    headers = {
+                        "Accept": "application/json",
+                        "Content-Type": content_type,
+                        "Origin": "https://www.ipqualityscore.com",
+                        "Referer": page_url,
+                    }
+                    if cookie:
+                        headers["Cookie"] = cookie
+                    out_body, out_status, out_headers = _checker._fetch(
+                        url,
+                        headers=headers,
+                        allow_http_error=True,
+                        method="POST",
+                        data=body,
+                        user_agent=_checker.UA,
+                        return_headers=True,
+                    )
+                    results.append({
+                        "label": label,
+                        "cookie": cookie,
+                        "body": body,
+                        "status": out_status,
+                        "set_cookie": (out_headers or {}).get("set-cookie"),
+                        "response": (out_body or "")[:500],
+                    })
+
+                do_post("baseline", "", '{"request_id":null}')
+                session = results[-1]["set_cookie"].split(";", 1)[0] if results[-1]["set_cookie"] else ""
+                do_post("session", session, '{"request_id":null}')
+                do_post("both", (consent + "; " if consent else "") + session, '{"request_id":null}')
+                do_post("empty_json", (consent + "; " if consent else "") + session, "{}")
+                do_post("text_plain", (consent + "; " if consent else "") + session,
+                        '{"request_id":null}', "text/plain;charset=UTF-8")
+                return jsonify({
+                    "ok": True,
+                    "mode": mode,
+                    "page_status": page_status,
+                    "consent": consent,
+                    "results": results,
+                }), 200
             if mode == "web":
                 fields = _checker._lookup_ipqs_web(probe_ip)
             else:
