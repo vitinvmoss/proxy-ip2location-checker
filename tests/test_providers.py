@@ -400,20 +400,94 @@ class IPQSTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Invalid key"):
             checker._parse_ipqs_payload({"success": False, "message": "Invalid key"})
 
-    def test_key_required_and_redacted(self):
-        with patch.dict("os.environ", {"IPQS_API_KEY": ""}, clear=False):
-            with self.assertRaisesRegex(ValueError, "IPQS_API_KEY not configured"):
+    def test_key_missing_falls_back_to_web_lookup(self):
+        with patch.dict("os.environ", {"IPQS_API_KEY": ""}, clear=False), \
+                patch.object(checker, "_lookup_ipqs_web",
+                             side_effect=ValueError("blocked by Cloudflare")):
+            with self.assertRaisesRegex(
+                ValueError,
+                "IPQS_API_KEY not configured.*web lookup.*blocked by Cloudflare",
+            ):
                 checker._lookup_ipqs("8.8.8.8")
 
+    def test_api_error_falls_back_to_web_lookup(self):
+        key = "test-key"
+
+        def fake_fetch(url, **kwargs):
+            if "/free/json/ip/" in url:
+                return json.dumps({
+                    "success": True,
+                    "proxy": {
+                        "recent_abuse": True,
+                        "proxy": False,
+                        "vpn": True,
+                        "tor": False,
+                        "fraud_score": 88,
+                        "ISP": "Example ISP",
+                    },
+                }), 200
+            return json.dumps({
+                "success": False,
+                "message": "You have insufficient credits to make this query.",
+            }), 200
+
+        with patch.dict("os.environ", {"IPQS_API_KEY": key}, clear=False), \
+                patch.object(checker, "_fetch", side_effect=fake_fetch):
+            fields = checker._lookup_ipqs("8.8.8.8")
+        self.assertIs(fields["recent_abuse"], True)
+        self.assertIs(fields["vpn"], True)
+        self.assertEqual(fields["isp"], "Example ISP")
+
+    def test_api_key_is_redacted_from_combined_failure(self):
         key = "very-secret-key"
-        with patch.dict("os.environ", {"IPQS_API_KEY": key}, clear=False):
-            with patch.object(
-                checker, "_fetch",
-                side_effect=ValueError(f"curl failed for https://ipqualityscore.com/api/json/ip/{key}/8.8.8.8"),
-            ):
-                with self.assertRaises(ValueError) as ctx:
-                    checker._lookup_ipqs("8.8.8.8")
+        with patch.dict("os.environ", {"IPQS_API_KEY": key}, clear=False), \
+                patch.object(
+                    checker, "_fetch",
+                    side_effect=ValueError(
+                        f"curl failed for https://ipqualityscore.com/api/json/ip/{key}/8.8.8.8"
+                    ),
+                ):
+            with self.assertRaises(ValueError) as ctx:
+                checker._lookup_ipqs("8.8.8.8")
         self.assertNotIn(key, str(ctx.exception))
+
+    def test_web_payload_maps_nested_proxy_fields(self):
+        captured = {}
+        web_payload = {
+            "success": True,
+            "proxy": {
+                "recent_abuse": True,
+                "proxy": False,
+                "vpn": True,
+                "tor": False,
+                "fraud_score": 80,
+                "isp": "Example ISP",
+                "country_code": "US",
+                "is_crawler": False,
+            },
+        }
+
+        def fake_fetch(url, **kwargs):
+            captured["url"] = url
+            captured.update(kwargs)
+            return json.dumps(web_payload), 200
+
+        with patch.object(checker, "_fetch", side_effect=fake_fetch):
+            fields = checker._lookup_ipqs_web("8.8.8.8")
+        self.assertIn("/free/json/ip/8.8.8.8", captured["url"])
+        self.assertEqual(captured["method"], "POST")
+        self.assertIs(fields["recent_abuse"], True)
+        self.assertIs(fields["vpn"], True)
+        self.assertEqual(fields["isp"], "Example ISP")
+        self.assertEqual(fields["label"], "Recent abuse (80)")
+
+    def test_web_lookup_reports_cloudflare_block(self):
+        with patch.object(
+            checker, "_fetch",
+            return_value=("<title>Just a moment...</title>", 403),
+        ):
+            with self.assertRaisesRegex(ValueError, "blocked by Cloudflare"):
+                checker._lookup_ipqs_web("8.8.8.8")
 
     def test_lookup_uses_key_path_and_parses_json(self):
         key = "test-key"

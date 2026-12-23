@@ -6,7 +6,7 @@ Flow per proxy:
   2. Run direct (non-proxied) HTTPS lookups against the exit IP in
      parallel: ipinfo.io, scamalytics.com/ip/<ip>, ip2proxy.com's keyless
      PX12 demo page, iplogs.com's keyless /v1/check probe API, whoer.com,
-     and optional IPQS with a key.
+     and IPQS (API key when configured, otherwise its keyless web lookup).
 
 Red flags group duplicate provider signals into one flag per issue: residential
 proxy, Tor, VPN/proxy, hosting/data center, recent abuse, blacklists, elevated
@@ -59,6 +59,8 @@ IP2PROXY_DEMO_URL = "https://www.ip2proxy.com/demo"
 IP2PROXY_DEMO_UA = "Mozilla/5.0"
 IPLOGS_CHECK_URL = "https://iplogs.com/v1/check"
 IPQS_API_URL = "https://ipqualityscore.com/api/json/ip"
+IPQS_WEB_URL = "https://www.ipqualityscore.com/free/json/ip"
+IPQS_WEB_REFERER = "https://www.ipqualityscore.com/free-ip-lookup-proxy-vpn-test"
 
 _IP2PROXY_TYPE_LABELS = {
     "VPN": "VPN",
@@ -777,17 +779,20 @@ def _parse_ipqs_payload(payload):
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             fields[target_key] = value
 
-    for source_key, target_key in (
-        ("ISP", "isp"),
-        ("organization", "organization"),
-        ("country_code", "country_code"),
-        ("region", "region"),
-        ("city", "city"),
-        ("timezone", "timezone"),
-        ("connection_type", "connection_type"),
-        ("reputation", "reputation"),
+    for source_keys, target_key in (
+        (("ISP", "isp"), "isp"),
+        (("organization", "Organization"), "organization"),
+        (("country_code",), "country_code"),
+        (("region",), "region"),
+        (("city",), "city"),
+        (("timezone",), "timezone"),
+        (("connection_type",), "connection_type"),
+        (("reputation",), "reputation"),
     ):
-        value = payload.get(source_key)
+        value = next(
+            (payload.get(key) for key in source_keys if payload.get(key) is not None),
+            None,
+        )
         if isinstance(value, str) and value.strip():
             fields[target_key] = value.strip()
 
@@ -804,12 +809,8 @@ def _parse_ipqs_payload(payload):
     return fields
 
 
-def _lookup_ipqs(ip):
-    """Optional IPQS lookup. The keyless IPQS page is Cloudflare-blocked."""
-    key = _ipqs_api_key()
-    if not key:
-        raise ValueError("IPQS_API_KEY not configured")
-
+def _lookup_ipqs_api(ip, key):
+    """Official IPQS JSON API lookup using the configured key."""
     url = (
         f"{IPQS_API_URL}/{urllib.parse.quote(key, safe='')}/"
         f"{urllib.parse.quote(ip, safe=':')}"
@@ -847,6 +848,88 @@ def _lookup_ipqs(ip):
         return _parse_ipqs_payload(payload)
     except ValueError as exc:
         raise ValueError(_redact_secret(str(exc), key)) from None
+
+
+def _lookup_ipqs_web(ip):
+    """Keyless fallback using the JSON endpoint behind IPQS's free web tool.
+
+    This mirrors the site's own lookup form (POST /free/json/ip/<ip>), with
+    no browser automation or challenge solving. If Cloudflare still returns a
+    challenge/block page, report it as unavailable so the caller can show a
+    coverage note instead of a false clean result.
+    """
+    url = f"{IPQS_WEB_URL}/{urllib.parse.quote(ip, safe=':')}"
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "Origin": "https://www.ipqualityscore.com",
+        "Referer": IPQS_WEB_REFERER,
+    }
+    try:
+        body, status = _fetch(
+            url,
+            headers=headers,
+            allow_http_error=True,
+            method="POST",
+            data=json.dumps({"request_id": None}),
+            user_agent=UA,
+        )
+    except Exception as exc:
+        raise ValueError(
+            "ipqualityscore.com web lookup failed: " + sanitize_error(exc)
+        ) from None
+
+    lowered = (body or "").lower()
+    cloudflare_block = any(
+        marker in lowered
+        for marker in (
+            "just a moment", "attention required", "cf-chl", "cloudflare",
+        )
+    )
+    if status != 200:
+        if cloudflare_block:
+            raise ValueError(
+                f"ipqualityscore.com web lookup blocked by Cloudflare (HTTP {status})"
+            )
+        raise ValueError(
+            f"ipqualityscore.com web lookup HTTP {status}: unexpected response"
+        )
+    payload = _json_or_none(body)
+    if not isinstance(payload, dict):
+        if cloudflare_block:
+            raise ValueError("ipqualityscore.com web lookup blocked by Cloudflare")
+        raise ValueError("ipqualityscore.com web lookup returned invalid JSON")
+    message = _api_error_message(payload)
+    if payload.get("success") is False:
+        raise ValueError(
+            "ipqualityscore.com web lookup error: "
+            + (message or "request rejected")
+        )
+
+    # The free endpoint nests the same fields under "proxy".
+    nested = payload.get("proxy")
+    data = dict(nested) if isinstance(nested, dict) else dict(payload)
+    data.setdefault("success", True)
+    return _parse_ipqs_payload(data)
+
+
+def _lookup_ipqs(ip):
+    """Try the API when configured, then fall back to the keyless web lookup."""
+    key = _ipqs_api_key()
+    primary_error = "IPQS_API_KEY not configured"
+    if key:
+        try:
+            return _lookup_ipqs_api(ip, key)
+        except Exception as exc:
+            primary_error = _redact_secret(str(exc), key)
+    try:
+        return _lookup_ipqs_web(ip)
+    except Exception as exc:
+        web_error = sanitize_error(str(exc))
+    message = f"{primary_error}; web lookup: {web_error}"
+    if key:
+        message = _redact_secret(message, key)
+    raise ValueError(message)
 
 
 def _ip2proxy_value(value):
@@ -2094,7 +2177,12 @@ def check_proxy(proxy_line, exit_ip=None):
         if not error:
             continue
         if label == "IPQS" and "insufficient credits" in str(error).lower():
-            coverage_notes.append("IPQS: credits exhausted (free plan limit)")
+            note = "IPQS: credits exhausted (free plan limit)"
+            if "web lookup blocked by cloudflare" in str(error).lower():
+                note += "; keyless web lookup blocked by Cloudflare"
+            elif "web lookup:" in str(error).lower():
+                note += "; keyless web lookup unavailable"
+            coverage_notes.append(note)
         else:
             coverage_notes.append(f"{label}: {error}")
     if not proxy:
