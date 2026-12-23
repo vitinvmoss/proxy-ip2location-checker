@@ -489,6 +489,21 @@ class IPQSTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "blocked by Cloudflare"):
                 checker._lookup_ipqs_web("8.8.8.8")
 
+    def test_web_lookup_prefers_json_error_over_marketing_message(self):
+        payload = {
+            "message": "Free lookups provided by IPQS.com - Get a free account",
+            "success": False,
+            "error": "Please reload the page and try again.",
+        }
+        with patch.object(
+            checker, "_fetch",
+            return_value=(json.dumps(payload), 403),
+        ):
+            with self.assertRaisesRegex(
+                ValueError, "HTTP 403: Please reload the page and try again."
+            ):
+                checker._lookup_ipqs_web("8.8.8.8")
+
     def test_lookup_uses_key_path_and_parses_json(self):
         key = "test-key"
         captured = {}

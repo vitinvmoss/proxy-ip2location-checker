@@ -886,24 +886,34 @@ def _lookup_ipqs_web(ip):
             "just a moment", "attention required", "cf-chl", "cloudflare",
         )
     )
+    payload = _json_or_none(body)
+    web_message = None
+    if isinstance(payload, dict):
+        # The free endpoint puts the actionable error in "error" and uses
+        # "message" for marketing/status text.
+        raw_message = payload.get("error")
+        if isinstance(raw_message, str) and raw_message.strip():
+            web_message = sanitize_error(raw_message.strip())[:300]
+        else:
+            web_message = _api_error_message(payload)
     if status != 200:
         if cloudflare_block:
             raise ValueError(
                 f"ipqualityscore.com web lookup blocked by Cloudflare (HTTP {status})"
             )
+        if web_message:
+            raise ValueError(
+                f"ipqualityscore.com web lookup HTTP {status}: {web_message}"
+            )
         raise ValueError(
             f"ipqualityscore.com web lookup HTTP {status}: unexpected response"
         )
-    payload = _json_or_none(body)
     if not isinstance(payload, dict):
-        if cloudflare_block:
-            raise ValueError("ipqualityscore.com web lookup blocked by Cloudflare")
         raise ValueError("ipqualityscore.com web lookup returned invalid JSON")
-    message = _api_error_message(payload)
     if payload.get("success") is False:
         raise ValueError(
             "ipqualityscore.com web lookup error: "
-            + (message or "request rejected")
+            + (web_message or "request rejected")
         )
 
     # The free endpoint nests the same fields under "proxy".
