@@ -1017,6 +1017,29 @@ class UsageAndSummaryTests(unittest.TestCase):
         }
         return ipinfo, scam, ip2proxy
 
+    def test_ipqs_credit_error_note_mentions_failed_web_fallback(self):
+        ipinfo, scam, ip2proxy = self._clean_provider_patches()
+        error = (
+            "ipqualityscore.com API error: You have insufficient credits to "
+            "make this query.; web lookup: ipqualityscore.com web lookup HTTP "
+            "403: Please reload the page and try again."
+        )
+        with patch.object(checker, "_lookup_ipinfo", return_value=ipinfo), \
+                patch.object(checker, "_lookup_scamalytics", return_value=scam), \
+                patch.object(checker, "_lookup_ip2proxy", return_value=ip2proxy), \
+                patch.object(checker, "_lookup_iplogs", return_value=None), \
+                patch.object(checker, "_lookup_whoer_ip",
+                             return_value={"proxy": False, "risk_score": 0}), \
+                patch.object(checker, "_lookup_ipqs",
+                             side_effect=ValueError(error)):
+            result = checker.check_proxy("8.8.8.8")
+        summary = result["summary"]
+        self.assertIn(
+            "IPQS: credits exhausted (free plan limit); keyless web lookup unavailable",
+            summary["coverage_notes"],
+        )
+        self.assertEqual(summary["red_flags"], [])
+
     def test_summary_primary_verdict_and_whoer_to_blacklist(self):
         ipinfo, scam, ip2proxy = self._clean_provider_patches()
         iplogs = {
