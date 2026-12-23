@@ -117,6 +117,26 @@ def healthz():
                     user_agent=_checker.UA,
                     return_headers=True,
                 )
+                retry_cookie = (
+                    (post_headers or {}).get("set-cookie", "").split(";", 1)[0]
+                )
+                retry_body, retry_status, retry_headers = (None, None, {})
+                if retry_cookie:
+                    retry_body, retry_status, retry_headers = _checker._fetch(
+                        f"{_checker.IPQS_WEB_URL}/{probe_ip}",
+                        headers={
+                            "Accept": "application/json",
+                            "Content-Type": "application/json",
+                            "Origin": "https://www.ipqualityscore.com",
+                            "Referer": page_url,
+                            "Cookie": retry_cookie,
+                        },
+                        allow_http_error=True,
+                        method="POST",
+                        data='{"request_id": null}',
+                        user_agent=_checker.UA,
+                        return_headers=True,
+                    )
                 return jsonify({
                     "ok": True,
                     "mode": mode,
@@ -127,6 +147,10 @@ def healthz():
                     "post_status": post_status,
                     "post_headers": post_headers,
                     "post_body": (post_body or "")[:1200],
+                    "retry_cookie": retry_cookie,
+                    "retry_status": retry_status,
+                    "retry_headers": retry_headers,
+                    "retry_body": (retry_body or "")[:1200],
                 }), 200
             if mode == "web":
                 fields = _checker._lookup_ipqs_web(probe_ip)
